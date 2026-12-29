@@ -118,3 +118,33 @@ export function calculateBookingFinancialSummary({
     refundableTotal: Math.max(0, netPaidTotal),
   };
 }
+
+/** Cancellation refunds written as standalone ledger entries only.
+ * Linked QR receipts must be refunded through their own payment workflow.
+ */
+export function calculateManualRefundable(
+  payments: Array<PaymentLike & { id: string }>,
+  refunds: Array<RefundLike & { paymentId: string }>,
+) {
+  const cents = (value: MoneyValue) => Math.round(Number(value) * 100);
+  const linked = new Set(refunds.map((refund) => refund.paymentId));
+  const manualIds = new Set(payments.filter((payment) => payment.status === PaymentStatus.PAID).map((payment) => payment.id));
+  let manual = 0;
+  let total = 0;
+  for (const payment of payments) {
+    const amount = cents(payment.amount);
+    if (payment.status === PaymentStatus.REFUNDED && !linked.has(payment.id)) {
+      manual -= amount;
+      total -= amount;
+    } else if (isVerifiedPaymentStatus(payment.status) || (payment.status === PaymentStatus.REFUNDED && linked.has(payment.id))) {
+      total += amount;
+      if (manualIds.has(payment.id)) manual += amount;
+    }
+  }
+  for (const refund of refunds) {
+    const amount = cents(refund.amount);
+    total -= amount;
+    if (manualIds.has(refund.paymentId)) manual -= amount;
+  }
+  return Math.max(0, Math.min(manual, total)) / 100;
+}

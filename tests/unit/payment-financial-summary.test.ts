@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { calculateBookingFinancialSummary } from "../../lib/payments/financial-summary";
+import { calculateBookingFinancialSummary, calculateManualRefundable } from "../../lib/payments/financial-summary";
 
 test("financial summary separates gross paid, refunds, net paid, and outstanding", () => {
   const summary = calculateBookingFinancialSummary({
@@ -67,4 +67,28 @@ test("financial summary reports zero outstanding only when net paid covers grand
 
   assert.equal(unpaid.outstandingTotal, 1);
   assert.equal(fullyPaid.outstandingTotal, 0);
+});
+
+test("manual refundable distinguishes standalone and linked QR refunds", () => {
+  const payments = [
+    { id: "cash", amount: "100.25", status: "PAID" },
+    { id: "full-qr", amount: 200, status: "REFUNDED" },
+    { id: "partial-qr", amount: 300, status: "PARTIALLY_REFUNDED" },
+    { id: "pending-qr", amount: 999, status: "PENDING_VERIFICATION" },
+    { id: "legacy", amount: 20, status: "REFUNDED" },
+  ];
+  const refunds = [
+    { paymentId: "cash", amount: 10.05 },
+    { paymentId: "full-qr", amount: 200 },
+    { paymentId: "partial-qr", amount: 100 },
+  ];
+  assert.equal(calculateManualRefundable(payments, refunds), 70.2);
+  assert.equal(calculateManualRefundable([...payments, { id: "new", amount: 70.2, status: "REFUNDED" }], refunds), 0);
+});
+test("manual refundable is conservatively capped by overall balance", () => {
+  assert.equal(calculateManualRefundable([
+    { id: "cash", amount: 100, status: "PAID" },
+    { id: "qr", amount: 20, status: "PARTIALLY_REFUNDED" },
+  ], [{ paymentId: "qr", amount: 30 }]), 90);
+  assert.equal(calculateManualRefundable([{ id: "qr", amount: 999, status: "VERIFIED" }], []), 0);
 });

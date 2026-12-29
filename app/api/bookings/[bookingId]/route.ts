@@ -11,7 +11,7 @@ import {
 } from "@/lib/api/validation";
 import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
 import { compareRoomsByZoneAndNumber } from "@/lib/bookings/room-sort";
-import { calculateBookingFinancialSummary } from "@/lib/payments/financial-summary";
+import { calculateBookingFinancialSummary, calculateManualRefundable } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
 import { createClient } from "@/lib/supabase/server";
 import { NextRequest, NextResponse } from "next/server";
@@ -72,7 +72,7 @@ export async function GET(
         payments: {
           orderBy: { createdAt: "desc" },
         },
-        paymentRefunds: { select: { amount: true } },
+        paymentRefunds: { select: { amount: true, paymentId: true } },
         orders: {
           where: { status: { not: "CANCELLED" } },
           include: {
@@ -217,6 +217,7 @@ export async function GET(
         charges: financialSummary.chargeTotal,
         orders: financialSummary.extraOrderTotal,
         paid: financialSummary.netPaidTotal,
+        manualRefundable: calculateManualRefundable(booking.payments, booking.paymentRefunds),
         pending: financialSummary.pendingTotal,
         grand: financialSummary.grandTotal,
         outstanding: financialSummary.outstandingTotal,

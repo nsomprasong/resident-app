@@ -103,7 +103,7 @@ interface Detail {
   charges: Item[];
   orders: ManagedFoodItem[];
   payments: Item[];
-  totals: { grand: number; paid: number; outstanding: number };
+  totals: { grand: number; paid: number; outstanding: number; manualRefundable?: number };
   allowedStatuses: string[];
   housekeepingReady: boolean;
 }
@@ -214,11 +214,12 @@ export default function BookingDetailPage() {
     amount: number,
     _method: string,
     channelId: string,
+    requestId: string,
   ) => {
     const response = await fetch(`/api/bookings/${bookingId}/refunds`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ amount, channelId }),
+      body: JSON.stringify({ amount, channelId, requestId }),
     });
     const result = (await response.json()) as { message?: string };
     if (!response.ok) throw new Error(result.message);
@@ -967,9 +968,9 @@ export default function BookingDetailPage() {
                   </div>
                 </div>
                 {data.status === "CANCELLED"
-                  ? data.totals.paid > 0 && (
+                  ? (data.totals.manualRefundable ?? 0) > 0 && (
                       <PayButton
-                        amount={data.totals.paid}
+                        amount={data.totals.manualRefundable ?? 0}
                         mode="refund"
                         onConfirm={confirmRefund}
                       />
