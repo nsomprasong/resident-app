@@ -11,6 +11,16 @@ export default defineConfig({
     entrypoint: "./worker.ts",
     compatibilityFlags: ["nodejs_compat"],
     compatibilityDate: "2026-12-29",
+    // Preserve the private preview's runtime security settings on Git deploys.
+    workersDev: true,
+    previewUrls: false,
+    observability: {
+      enabled: true,
+      headSamplingRate: 1,
+      redactQueryString: true,
+      logs: { enabled: true, invocationLogs: true, persist: true, headSamplingRate: 1 },
+      traces: { enabled: false },
+    },
     assets: {
       htmlHandling: "none",
       notFoundHandling: "none",
