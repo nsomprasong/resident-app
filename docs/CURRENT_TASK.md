@@ -6,7 +6,7 @@ Migrate the existing VPS deployment to a separate Cloudflare Workers preview wit
 
 ## Status
 
-IN_PROGRESS — code and local checks completed; GitHub repository access granted. Live Cloudflare preview and production cutover not verified.
+IN_PROGRESS — private Cloudflare Preview deployed; Hyperdrive connectivity verified with read-only SQL. Authenticated login failed in the Worker query compiler; fixed locally and awaiting redeployment and authenticated verification. Production cutover not verified.
 
 ## Evidence
 
@@ -14,6 +14,7 @@ IN_PROGRESS — code and local checks completed; GitHub repository access grante
 - Cloudflare configuration, Vite build, request-scoped Prisma with cache-disabled Hyperdrive intended for live data, lazy VPS fallback. No database schema changes.
 - Local Worker build and smoke: health 200, unauthenticated bookings API 401, login 200, dashboard redirects to login. No live database was contacted.
 - Unit tests: 220/220 passed; typecheck and lint passed (5 existing warnings); both Next.js and Cloudflare builds passed with dummy build-time variables. Dashboard is force-dynamic to avoid prerendering sensitive live metrics.
+- Live login POST returned 500 (React error #441) with stack in Prisma query compiler `new WebAssembly.Module`. Fix: add a separate `workerd` Prisma generator and resolve it only in the Vite/Cloudflare build. Node.js generator remains unchanged for VPS, scripts and tests. Local CF build emits the precompiled `.wasm` module; lint/typecheck passed. No database tables or Prisma migrations changed for this bug fix.
 
 ## Next Action
 

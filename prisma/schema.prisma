@@ -3,6 +3,14 @@ generator client {
   output   = "../generated/prisma"
 }
 
+// The Workers runtime requires a precompiled WebAssembly module. Keep the
+// Node.js generator above for the existing VPS, CLI scripts and unit tests.
+generator clientWorker {
+  provider = "prisma-client"
+  output   = "../generated/prisma-worker"
+  runtime  = "workerd"
+}
+
 datasource db {
   provider = "postgresql"
 }
