@@ -1,25 +1,14 @@
-import {
-  BookingStatus,
-  ChargeType,
-  OrderStatus,
-} from "@/generated/prisma/client";
+import { BookingStatus } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
+  isRecord,
   readJsonObject,
   validationErrorResponse,
   type ValidationIssue,
 } from "@/lib/api/validation";
-import { getCurrentUser } from "@/lib/auth/current-user";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import {
-  activeBookingConflictStatuses,
-  bookableRaftStatuses,
-  bookableRoomStatuses,
-  bookingNightOverlapWhere,
-} from "@/lib/bookings/availability";
-import { acquireBookingResourceLocks } from "@/lib/bookings/resource-locks";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { createClient } from "@/lib/supabase/server";
 import { parseBookingExtraCharges } from "@/lib/bookings/extra-charges";
-import { formatGroupPackageDescription } from "@/lib/bookings/group-package";
 import { prisma } from "@/lib/prisma";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -120,7 +109,9 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("booking.write");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized") return apiErrorResponse("ไม่มีสิทธิ์สร้างรายการจอง", 403, "FORBIDDEN");
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -318,7 +309,7 @@ export async function POST(request: NextRequest) {
             message: "เมนูพิเศษใช้ได้เฉพาะการจองแบบกลุ่ม",
           });
         }
-        if (!Number.isFinite(quantity) || quantity <= 0) {
+        if (!Number.isInteger(quantity) || quantity <= 0) {
           issues.push({ path: `foodItems.${index}.quantity`, message: "Food quantity must be greater than 0" });
         }
         if (isExtra === null) {
@@ -337,7 +328,7 @@ export async function POST(request: NextRequest) {
         const customOk = isCustom && customUnitPrice !== null && modeValue === "group";
         if (
           (catalogOk || customOk) &&
-          Number.isFinite(quantity) &&
+          Number.isInteger(quantity) &&
           quantity > 0 &&
           isExtra !== null &&
           note !== undefined
@@ -386,7 +377,7 @@ export async function POST(request: NextRequest) {
     const groupIssues: ValidationIssue[] = [];
     if (
       mode === "group" &&
-      (!Number.isFinite(guestCount) ||
+      (!Number.isInteger(guestCount) ||
         !guestCount ||
         guestCount < 1)
     ) {
@@ -421,328 +412,38 @@ export async function POST(request: NextRequest) {
         "วันเช็กอินต้องเป็นวันนี้หรือวันในอนาคต",
         [{ path: "checkIn", message: "Check-in date cannot be in the past" }],
       );
-    const selectedRoomIds = roomIds ?? [];
-    const selectedRaftIds = selectedRafts.map((item) => item.id);
-    const raftExtraById = new Map(
-      selectedRafts.map((item) => [
-        item.id,
-        mode === "group" ? item.isExtra : true,
-      ]),
-    );
-    const result = await prisma.$transaction(async (tx) => {
-      await acquireBookingResourceLocks(tx, {
-        roomIds: selectedRoomIds,
-        raftIds: selectedRaftIds,
-      });
-      const rooms = await tx.room.findMany({
-        where: { id: { in: selectedRoomIds } },
-        include: { roomType: true },
-      });
-      const rafts = await tx.raft.findMany({ where: { id: { in: selectedRaftIds } } });
-      const catalogFoodIds = [
-        ...new Set(
-          foodItems
-            .map((item) => item.productId)
-            .filter((id): id is string => Boolean(id)),
-        ),
-      ];
-      const products = catalogFoodIds.length
-        ? await tx.product.findMany({
-            where: {
-              id: { in: catalogFoodIds },
-              isActive: true,
-            },
-          })
-        : [];
-      if (rooms.length !== selectedRoomIds.length) throw new Error("ROOM_NOT_FOUND");
-      if (rafts.length !== selectedRaftIds.length) throw new Error("RAFT_NOT_FOUND");
-      if (rooms.some((room) => !bookableRoomStatuses.includes(room.status))) {
-        throw new Error("ROOM_NOT_AVAILABLE");
-      }
-      if (rafts.some((raft) => !bookableRaftStatuses.includes(raft.status))) {
-        throw new Error("RAFT_NOT_AVAILABLE");
-      }
-      if (products.length !== catalogFoodIds.length)
-        throw new Error("PRODUCT_NOT_FOUND");
-      const roomConflict = await tx.bookingRoom.findFirst({
-        where: {
-          roomId: { in: selectedRoomIds },
-          booking: {
-            status: {
-              in: activeBookingConflictStatuses,
-            },
-            ...bookingNightOverlapWhere(checkIn, checkOut),
-          },
-        },
-        include: { room: true },
-      });
-      if (roomConflict)
-        throw new Error(`ROOM_CONFLICT:${roomConflict.room.number}`);
-      const raftConflict = await tx.bookingRaft.findFirst({
-        where: {
-          raftId: { in: selectedRaftIds },
-          booking: {
-            status: { in: activeBookingConflictStatuses },
-            ...bookingNightOverlapWhere(checkIn, checkOut),
-          },
-        },
-        include: { raft: true },
-      });
-      if (raftConflict)
-        throw new Error(`RAFT_CONFLICT:${raftConflict.raft.number}`);
-      let guestId: string | undefined;
-      let tourGroupId: string | undefined;
-      if (mode === "group") {
-        const group = await tx.tourGroup.create({
-          data: {
-            name,
-            contactName: contactName || name,
-            phone,
-          },
-        });
-        tourGroupId = group.id;
-      } else if (guestIdValue) {
-        const existingGuest = await tx.guest.findUnique({
-          where: { id: guestIdValue },
-        });
-        if (!existingGuest) {
-          throw new Error("GUEST_NOT_FOUND");
-        }
-        const [firstName, ...last] = name.split(/\s+/);
-        await tx.guest.update({
-          where: { id: existingGuest.id },
-          data: {
-            firstName,
-            lastName: last.join(" ") || "-",
-            phone,
-          },
-        });
-        guestId = existingGuest.id;
-      } else {
-        const [firstName, ...last] = name.split(/\s+/);
-        const guest = await tx.guest.create({
-          data: {
-            firstName,
-            lastName: last.join(" ") || "-",
-            phone,
-          },
-        });
-        guestId = guest.id;
-      }
-      const nights = Math.max(
-        1,
-        Math.ceil((checkOut.getTime() - checkIn.getTime()) / 86_400_000),
-      );
-      const roomTotal = rooms.reduce(
-        (sum, room) => sum + Number(room.roomType.basePrice) * nights,
-        0,
-      );
-      const raftPayload = rafts.map((raft) => {
-        const isExtra = raftExtraById.get(raft.id) ?? mode !== "group";
-        return {
-          raft,
-          isExtra,
-          amount: Number(raft.basePrice) * nights,
-        };
-      });
-      const raftTotal = raftPayload.reduce((sum, item) => sum + item.amount, 0);
-      const extraRaftTotal = raftPayload
-        .filter((item) => item.isExtra)
-        .reduce((sum, item) => sum + item.amount, 0);
-      const extraRaftCount = raftPayload.filter((item) => item.isExtra).length;
-      const groupPackage =
-        mode === "group"
-          ? (guestCount ?? 0) * (pricePerPerson ?? 0)
-          : 0;
-      const booking = await tx.booking.create({
-        data: {
-          reference: `BK-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-          status: BookingStatus.PENDING,
-          checkIn,
-          checkOut,
-          guestId,
-          tourGroupId,
-          guestCount: mode === "group" ? guestCount : undefined,
-          pricePerPerson:
-            mode === "group" ? pricePerPerson : undefined,
-          rooms: {
-            create: rooms.map((room) => ({
-              roomId: room.id,
-              rate: room.roomType.basePrice,
-              isExtra: false,
-            })),
-          },
-          rafts: {
-            create: raftPayload.map(({ raft, isExtra }) => ({
-              raftId: raft.id,
-              rate: raft.basePrice,
-              isExtra,
-            })),
-          },
-          charges: {
-            create:
-              mode === "group"
-                ? [
-                    {
-                      type: ChargeType.OTHER,
-                      description: formatGroupPackageDescription(
-                        guestCount ?? 0,
-                        pricePerPerson ?? 0,
-                      ),
-                      amount: groupPackage,
-                    },
-                    ...(extraRaftCount
-                      ? [
-                          {
-                            type: ChargeType.RAFT,
-                            description: `แพคิดเพิ่ม ${extraRaftCount} หลัง · ${nights} คืน`,
-                            amount: extraRaftTotal,
-                          },
-                        ]
-                      : []),
-                    ...extraCharges.map((charge) => ({
-                      type: charge.type,
-                      description: charge.description,
-                      amount: charge.amount,
-                    })),
-                  ]
-                : [
-                    ...(rooms.length
-                      ? [
-                          {
-                            type: ChargeType.ROOM,
-                            description: `ค่าห้องพัก ${nights} คืน`,
-                            amount: roomTotal,
-                          },
-                        ]
-                      : []),
-                    ...(raftPayload.length
-                      ? [
-                          {
-                            type: ChargeType.RAFT,
-                            description: `ค่าแพ ${raftPayload.length} หลัง · ${nights} คืน`,
-                            amount: raftTotal,
-                          },
-                        ]
-                      : []),
-                    ...extraCharges.map((charge) => ({
-                      type: charge.type,
-                      description: charge.description,
-                      amount: charge.amount,
-                    })),
-                  ],
-          },
-        },
-        select: { id: true, reference: true },
-      });
-      if (foodItems.length) {
-        const productMap = new Map(
-          products.map((product) => [product.id, product]),
-        );
-        await tx.order.create({
-          data: {
-            number: `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-            status: OrderStatus.PENDING,
-            bookingId: booking.id,
-            roomId: rooms[0]?.id,
-            note:
-              mode === "group"
-                ? "อาหารหลักรวมในราคาเหมา"
-                : "อาหารสั่งพร้อมการจอง",
-            items: {
-              create: foodItems.map((item) =>
-                item.productId
-                  ? {
-                      productId: item.productId,
-                      customName: null,
-                      quantity: item.quantity,
-                      unitPrice: productMap.get(item.productId)!.price,
-                      isExtra: item.isExtra,
-                      ...(item.note ? { note: item.note } : {}),
-                    }
-                  : {
-                      productId: null,
-                      customName: item.customName,
-                      quantity: item.quantity,
-                      unitPrice: item.customUnitPrice ?? 0,
-                      isExtra: item.isExtra,
-                      ...(item.note ? { note: item.note } : {}),
-                    },
-              ),
-            },
-          },
-        });
-      }
-
-      // Persist group-only food set customization (does not mutate master FoodSet).
-      if (mode === "group" && tourGroupId && foodItems.length) {
-        let sourceFoodSetId: string | null = foodSetSourceId;
-        if (sourceFoodSetId) {
-          const source = await tx.foodSet.findUnique({
-            where: { id: sourceFoodSetId },
-            select: { id: true },
-          });
-          if (!source) sourceFoodSetId = null;
-        }
-        await tx.tourGroupFoodSet.create({
-          data: {
-            tourGroupId,
-            name: foodSetName || "ชุดของกรุ๊ป",
-            sourceFoodSetId,
-            items: {
-              create: foodItems.map((item) =>
-                item.productId
-                  ? {
-                      productId: item.productId,
-                      customName: null,
-                      customUnitPrice: null,
-                      quantity: item.quantity,
-                      isExtra: item.isExtra,
-                      ...(item.note ? { optionNote: item.note } : {}),
-                    }
-                  : {
-                      productId: null,
-                      customName: item.customName,
-                      customUnitPrice: item.customUnitPrice,
-                      quantity: item.quantity,
-                      isExtra: item.isExtra,
-                      ...(item.note ? { optionNote: item.note } : {}),
-                    },
-              ),
-            },
-          },
-        });
-      }
-
-      return {
-        id: booking.id,
-        reference: booking.reference,
-        tourGroupId: tourGroupId ?? null,
-      };
-    });
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "BOOKING_CREATED",
-      entityType: "BOOKING",
-      entityId: result.id,
-      metadata: {
-        mode,
-        roomCount: selectedRoomIds.length,
-        raftCount: selectedRaftIds.length,
-        foodItemCount: foodItems.length,
-        tourGroupId: result.tourGroupId,
-        nights: Math.max(
-          1,
-          Math.ceil((checkOut.getTime() - checkIn.getTime()) / 86_400_000),
-        ),
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_create_booking", {
+      p_input: {
+        mode, name, phone, contactName: contactName ?? null,
+        guestId: guestIdValue || null,
+        checkIn: checkInValue, checkOut: checkOutValue,
+        roomIds: roomIds ?? [], rafts: selectedRafts,
+        guestCount: mode === "group" ? guestCount : null,
+        pricePerPerson: mode === "group" ? pricePerPerson : null,
+        foodItems, extraCharges, foodSetName, foodSetSourceId,
       },
     });
-    return NextResponse.json(result, { status: 201 });
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์สร้างรายการจอง", 403, "FORBIDDEN");
+    if (error?.code === "22023") throw new Error(error.message);
+    if (error && ["22P02", "22003", "22007", "22008"].includes(error.code)) {
+      return validationErrorResponse("กรุณาตรวจสอบข้อมูลการจอง", [{ path: "body", message: "ข้อมูลไม่ถูกต้อง" }]);
+    }
+    if (error) {
+      console.error("Booking creation RPC failed", error.code);
+      return apiErrorResponse("ไม่สามารถบันทึกการจองได้", 500, "INTERNAL_ERROR");
+    }
+    const result: unknown = data;
+    if (!isRecord(result) || typeof result.id !== "string" || typeof result.reference !== "string"
+      || !(result.tourGroupId === null || typeof result.tourGroupId === "string")) {
+      return apiErrorResponse("ไม่สามารถบันทึกการจองได้", 500, "INTERNAL_ERROR");
+    }
+    return NextResponse.json({ id: result.id, reference: result.reference, tourGroupId: result.tourGroupId }, { status: 201 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
+    if (["INVALID_BOOKING", "INVALID_DATES", "INVALID_GROUP", "INVALID_CHARGES", "INVALID_FOOD"].includes(message)) {
+      return validationErrorResponse("กรุณาตรวจสอบข้อมูลการจอง", [{ path: "body", message: "ข้อมูลไม่ถูกต้อง" }]);
+    }
     if (message === "ROOM_NOT_FOUND")
       return apiErrorResponse("ไม่พบห้องที่เลือก", 400, "ROOM_NOT_FOUND");
     if (message === "RAFT_NOT_FOUND")
