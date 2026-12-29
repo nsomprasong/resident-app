@@ -5,7 +5,8 @@ import {
   validationErrorResponse,
   type ValidationIssue,
 } from "@/lib/api/validation";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { createClient } from "@/lib/supabase/server";
 import { recordAuditLog } from "@/lib/audit/audit-log";
 import {
   activeBookingConflictStatuses,
@@ -20,7 +21,9 @@ import { NextRequest, NextResponse } from "next/server";
 export async function POST(request: NextRequest, { params }: { params: Promise<{ bookingId: string }> }) {
   try {
     const { bookingId } = await params;
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("resource.manage");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized") return apiErrorResponse("ไม่มีสิทธิ์แก้ไขห้องหรือแพ", 403, "FORBIDDEN");
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -57,38 +60,19 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const selectedRoomIds = roomIds ?? [];
     const selectedRaftIds = raftIds ?? [];
 
-    const added = await prisma.$transaction(async (tx) => {
-      await acquireBookingResourceLocks(tx, {
-        roomIds: selectedRoomIds,
-        raftIds: selectedRaftIds,
-      });
-      const booking = await tx.booking.findUnique({ where: { id: bookingId }, include: { rooms: true, rafts: true } });
-      if (!booking) throw new Error("NOT_FOUND");
-      if (booking.status === BookingStatus.CHECKED_OUT || booking.status === BookingStatus.CANCELLED) throw new Error("BOOKING_CLOSED");
-      if (selectedRoomIds.some((id) => booking.rooms.some((item) => item.roomId === id)) || selectedRaftIds.some((id) => booking.rafts.some((item) => item.raftId === id))) throw new Error("ALREADY_ADDED");
-      const rooms = await tx.room.findMany({ where: { id: { in: selectedRoomIds } }, include: { roomType: true } }); const rafts = await tx.raft.findMany({ where: { id: { in: selectedRaftIds } } });
-      if (rooms.length !== selectedRoomIds.length || rafts.length !== selectedRaftIds.length) throw new Error("NOT_FOUND_RESOURCE");
-      if (rooms.some((room) => !bookableRoomStatuses.includes(room.status))) throw new Error("ROOM_NOT_AVAILABLE");
-      if (rafts.some((raft) => !bookableRaftStatuses.includes(raft.status))) throw new Error("RAFT_NOT_AVAILABLE");
-      const roomConflict = await tx.bookingRoom.findFirst({ where: { roomId: { in: selectedRoomIds }, bookingId: { not: bookingId }, booking: { status: { in: activeBookingConflictStatuses }, ...bookingNightOverlapWhere(booking.checkIn, booking.checkOut) } }, include: { room: true } });
-      if (roomConflict) throw new Error(`ROOM_CONFLICT:${roomConflict.room.number}`);
-      const raftConflict = await tx.bookingRaft.findFirst({ where: { raftId: { in: selectedRaftIds }, bookingId: { not: bookingId }, booking: { status: { in: activeBookingConflictStatuses }, ...bookingNightOverlapWhere(booking.checkIn, booking.checkOut) } }, include: { raft: true } });
-      if (raftConflict) throw new Error(`RAFT_CONFLICT:${raftConflict.raft.number}`);
-      const nights = Math.max(1, Math.ceil((booking.checkOut.getTime() - booking.checkIn.getTime()) / 86_400_000));
-      if (rooms.length) { await tx.bookingRoom.createMany({ data: rooms.map((room) => ({ bookingId, roomId: room.id, rate: room.roomType.basePrice, isExtra: true })) }); await tx.charge.create({ data: { bookingId, type: ChargeType.ROOM, description: `เพิ่มห้องพัก ${rooms.length} ห้อง · ${nights} คืน`, amount: rooms.reduce((sum, room) => sum + Number(room.roomType.basePrice) * nights, 0) } }); if (booking.status === BookingStatus.CHECKED_IN) { await tx.room.updateMany({ where: { id: { in: selectedRoomIds } }, data: { status: RoomStatus.OCCUPIED } }); const added = await tx.bookingRoom.findMany({ where: { bookingId, roomId: { in: selectedRoomIds } }, select: { id: true } }); await tx.roomInspection.createMany({ data: added.map((item) => ({ bookingRoomId: item.id })) }); } }
-      if (rafts.length) { await tx.bookingRaft.createMany({ data: rafts.map((raft) => ({ bookingId, raftId: raft.id, rate: raft.basePrice, isExtra: true })) }); await tx.charge.create({ data: { bookingId, type: ChargeType.RAFT, description: `เพิ่มแพ ${rafts.length} หลัง · ${nights} คืน`, amount: rafts.reduce((sum, raft) => sum + Number(raft.basePrice) * nights, 0) } }); }
-      return { roomCount: rooms.length, raftCount: rafts.length, nights };
+    const supabase = await createClient();
+    const { error } = await supabase.rpc("resident_add_booking_resources", {
+      p_booking_id: bookingId,
+      p_room_ids: selectedRoomIds,
+      p_raft_ids: selectedRaftIds,
     });
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "BOOKING_RESOURCES_ADDED",
-      entityType: "BOOKING",
-      entityId: bookingId,
-      metadata: added,
-    });
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์แก้ไขห้องหรือแพ", 403, "FORBIDDEN");
+    if (error?.code === "22P02") return apiErrorResponse("ไม่พบห้องหรือแพที่เลือก", 400, "NOT_FOUND_RESOURCE");
+    if (error?.code === "P0002" || error?.code === "22023") throw new Error(error.message);
+    if (error) {
+      console.error("Booking resource addition RPC failed", error.code);
+      return apiErrorResponse("ไม่สามารถเพิ่มห้องหรือแพได้", 500, "INTERNAL_ERROR");
+    }
     return NextResponse.json({ success: true }, { status: 201 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
@@ -180,7 +164,10 @@ export async function PATCH(
 ) {
   try {
     const { bookingId } = await params;
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("resource.manage");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized") return apiErrorResponse("ไม่มีสิทธิ์แก้ไขห้องหรือแพ", 403, "FORBIDDEN");
+    const currentUser = authorization.currentUser;
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
