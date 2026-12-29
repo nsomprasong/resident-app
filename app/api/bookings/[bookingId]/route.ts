@@ -10,10 +10,7 @@ import {
   type ValidationIssue,
 } from "@/lib/api/validation";
 import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
-import { recordAuditLog } from "@/lib/audit/audit-log";
 import { compareRoomsByZoneAndNumber } from "@/lib/bookings/room-sort";
-import { cancelUnfinishedOrdersForBooking } from "@/lib/orders/kitchen-workflow";
-import { acquireBookingFinancialLock } from "@/lib/payments/financial-locks";
 import { calculateBookingFinancialSummary } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
 import { createClient } from "@/lib/supabase/server";
@@ -251,7 +248,6 @@ export async function PATCH(
     if (authorization.status !== "authorized") {
       return apiErrorResponse("ไม่มีสิทธิ์เปลี่ยนสถานะการจอง", 403, "FORBIDDEN");
     }
-    const currentUser = authorization.currentUser;
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -273,68 +269,22 @@ export async function PATCH(
       return validationErrorResponse("สถานะไม่ถูกต้อง", issues);
 
     if (closeJobValue === true) {
-      const closed = await prisma.$transaction(async (tx) => {
-        await acquireBookingFinancialLock(tx, bookingId);
-        const booking = await tx.booking.findUnique({
-          where: { id: bookingId },
-          include: {
-            rooms: { include: { inspection: true } },
-            charges: true,
-            payments: true,
-            paymentRefunds: { select: { amount: true } },
-            orders: {
-              where: { status: { not: "CANCELLED" } },
-              include: { items: true },
-            },
-          },
-        });
-        if (!booking) throw new Error("NOT_FOUND");
-        if (booking.status !== BookingStatus.CHECKED_OUT)
-          throw new Error("NOT_CHECKED_OUT");
-        const financialSummary = calculateBookingFinancialSummary({
-          charges: booking.charges,
-          orders: booking.orders,
-          payments: booking.payments,
-          paymentRefunds: booking.paymentRefunds,
-        });
-        if (financialSummary.outstandingTotal > 0)
-          throw new Error("PAYMENT_OUTSTANDING");
-        if (
-          booking.rooms.some(
-            (room) => room.inspection?.status !== InspectionStatus.COMPLETED,
-          )
-        )
-          throw new Error("INSPECTION_PENDING");
-        const cancelled = await cancelUnfinishedOrdersForBooking(tx, bookingId);
-        const updatedBooking = await tx.booking.update({
-          where: { id: bookingId },
-          data: { closedAt: new Date() },
-          select: { id: true, closedAt: true },
-        });
-        return {
-          ...updatedBooking,
-          cancelledUnfinishedOrders: cancelled.count,
-        };
-      });
-      await recordAuditLog({
-        actor: {
-          employeeId: currentUser?.employee?.id,
-          authUserId: currentUser?.user.id,
-        },
-        action: "BOOKING_JOB_CLOSED",
-        entityType: "BOOKING",
-        entityId: closed.id,
-        metadata: {
-          bookingId,
-          closedAt: closed.closedAt?.toISOString() ?? null,
-          cancelledUnfinishedOrders: closed.cancelledUnfinishedOrders,
-        },
-      });
-      return NextResponse.json({
-        ...closed,
-        jobClosed: true,
-        cancelledUnfinishedOrders: closed.cancelledUnfinishedOrders,
-      });
+      const supabase = await createClient();
+      const { data, error } = await supabase.rpc("resident_close_booking_job", { p_booking_id: bookingId });
+      if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์ปิดงาน", 403, "FORBIDDEN");
+      if (error?.code === "P0002" || error?.code === "22P02") throw new Error("NOT_FOUND");
+      if (error?.code === "22023") throw new Error(error.message);
+      if (error) {
+        console.error("Booking closing RPC failed", error.code);
+        return apiErrorResponse("ไม่สามารถปิดงานได้", 500, "INTERNAL_ERROR");
+      }
+      const closed: unknown = data;
+      if (!isRecord(closed) || typeof closed.id !== "string" || closed.id.toLowerCase() !== bookingId.toLowerCase()
+        || closed.jobClosed !== true || typeof closed.closedAt !== "string"
+        || typeof closed.cancelledUnfinishedOrders !== "number") {
+        return apiErrorResponse("ไม่สามารถยืนยันผลการปิดงานได้", 500, "INTERNAL_ERROR");
+      }
+      return NextResponse.json(closed);
     }
     const status = statusValue as BookingStatus;
     // The operation's private DB role may change lifecycle fields only. It
@@ -385,6 +335,8 @@ export async function PATCH(
         409,
         "INSPECTION_PENDING",
       );
+    if (message === "PAYMENT_PENDING")
+      return apiErrorResponse("ยังมีรายการชำระเงินรอตรวจสอบ กรุณาตรวจให้เสร็จก่อนปิดงาน", 409, "PAYMENT_PENDING");
     if (message === "PAYMENT_OUTSTANDING")
       return apiErrorResponse(
         "กรุณาชำระเงินให้ครบก่อนปิดงาน",

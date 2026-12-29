@@ -1,20 +1,13 @@
-import {
-  BookingStatus,
-  PaymentMethod,
-  PaymentStatus,
-} from "@/generated/prisma/client";
+import { PaymentMethod } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
+  isRecord,
   readJsonObject,
   validationErrorResponse,
   type ValidationIssue,
 } from "@/lib/api/validation";
-import { getCurrentUser } from "@/lib/auth/current-user";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { cancelUnfinishedOrdersForBooking } from "@/lib/orders/kitchen-workflow";
-import { acquireBookingFinancialLock } from "@/lib/payments/financial-locks";
-import { calculateBookingFinancialSummary } from "@/lib/payments/financial-summary";
-import { prisma } from "@/lib/prisma";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { createClient } from "@/lib/supabase/server";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function POST(
@@ -23,7 +16,9 @@ export async function POST(
 ) {
   try {
     const { bookingId } = await params;
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("payment.collect");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized") return apiErrorResponse("ไม่มีสิทธิ์รับชำระเงิน", 403, "FORBIDDEN");
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -39,7 +34,14 @@ export async function POST(
         ? parsed.body.reference.trim()
         : undefined;
 
-    if (!Number.isFinite(amount) || amount <= 0) {
+    const requestId = parsed.body.requestId;
+    if (requestId !== undefined && (typeof requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId))) {
+      issues.push({ path: "requestId", message: "Invalid payment request id" });
+    }
+
+    if ((typeof parsed.body.amount !== "number" && typeof parsed.body.amount !== "string") ||
+      !Number.isFinite(amount) || amount <= 0 || amount > 99999999.99 ||
+      Math.abs(amount * 100 - Math.round(amount * 100)) > 0.00001) {
       issues.push({ path: "amount", message: "Payment amount must be greater than 0" });
     }
     if (
@@ -62,114 +64,30 @@ export async function POST(
       );
 
     const method = methodValue ? (methodValue as PaymentMethod) : PaymentMethod.TRANSFER;
-    const payment = await prisma.$transaction(async (tx) => {
-      await acquireBookingFinancialLock(tx, bookingId);
-      const channel = channelId
-        ? await tx.paymentChannel.findFirst({
-            where: { id: channelId, isActive: true },
-          })
-        : null;
-      if (channelId && !channel) throw new Error("CHANNEL_NOT_FOUND");
-      const booking = await tx.booking.findUnique({
-        where: { id: bookingId },
-        include: {
-          charges: true,
-          payments: {
-            orderBy: { createdAt: "asc" },
-          },
-          paymentRefunds: { select: { amount: true } },
-          orders: {
-            where: { status: { not: "CANCELLED" } },
-            include: { items: true },
-          },
-        },
-      });
-      if (!booking) throw new Error("NOT_FOUND");
-      if (booking.status === "CANCELLED") throw new Error("CANCELLED");
-      const summary = calculateBookingFinancialSummary({
-        charges: booking.charges,
-        orders: booking.orders,
-        payments: booking.payments,
-        paymentRefunds: booking.paymentRefunds,
-      });
-      const outstanding = summary.outstandingTotal;
-      if (outstanding <= 0) throw new Error("ALREADY_PAID");
-      if (amount > outstanding) throw new Error("OVERPAY");
-      const paidInstallmentCount = booking.payments.filter(
-        (item) =>
-          item.status === PaymentStatus.PAID ||
-          item.status === PaymentStatus.VERIFIED ||
-          item.status === PaymentStatus.PARTIALLY_REFUNDED,
-      ).length;
-      const installment = paidInstallmentCount + 1;
-      const created = await tx.payment.create({
-        data: {
-          bookingId,
-          amount,
-          method: channel?.method ?? method,
-          channelId: channel?.id,
-          status: PaymentStatus.PAID,
-          reference:
-            reference ||
-            (installment === 1
-              ? "เงินมัดจำ"
-              : `ชำระเงินครั้งที่ ${installment}`),
-          paidAt: new Date(),
-        },
-        select: {
-          id: true,
-          amount: true,
-          method: true,
-          status: true,
-          reference: true,
-        },
-      });
-
-      let cancelledUnfinishedOrders = 0;
-      const paymentsAfterPay = [
-        ...booking.payments,
-        { amount, status: PaymentStatus.PAID },
-      ];
-      const settlementAfterPay = calculateBookingFinancialSummary({
-        charges: booking.charges,
-        orders: booking.orders.filter((order) => order.status === "DELIVERED"),
-        payments: paymentsAfterPay,
-        paymentRefunds: booking.paymentRefunds,
-      });
-      if (
-        booking.status === BookingStatus.CHECKED_OUT &&
-        settlementAfterPay.outstandingTotal <= 0
-      ) {
-        const cancelled = await cancelUnfinishedOrdersForBooking(tx, bookingId);
-        cancelledUnfinishedOrders = cancelled.count;
-      }
-
-      return { created, cancelledUnfinishedOrders };
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_collect_booking_payment", {
+      p_booking_id: bookingId,
+      p_amount: Math.round(amount * 100) / 100,
+      p_method: method,
+      p_channel_id: channelId ?? null,
+      p_reference: reference ?? null,
+      p_request_id: requestId ?? null,
     });
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "PAYMENT_COLLECTED",
-      entityType: "PAYMENT",
-      entityId: payment.created.id,
-      metadata: {
-        bookingId,
-        amount,
-        method: payment.created.method,
-        status: payment.created.status,
-        cancelledUnfinishedOrders: payment.cancelledUnfinishedOrders,
-      },
-    });
-    return NextResponse.json(
-      {
-        ...payment.created,
-        amount: Number(payment.created.amount),
-        cancelledUnfinishedOrders: payment.cancelledUnfinishedOrders,
-      },
-      { status: 201 },
-    );
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์รับชำระเงิน", 403, "FORBIDDEN");
+    if (error?.code === "22P02") return apiErrorResponse("ข้อมูลการชำระเงินไม่ถูกต้อง", 400, "INVALID_INPUT");
+    if (error?.code === "P0002" || error?.code === "22023") throw new Error(error.message);
+    if (error) {
+      console.error("Payment collection RPC failed", error.code);
+      return apiErrorResponse("ไม่สามารถบันทึกการชำระเงินได้", 500, "INTERNAL_ERROR");
+    }
+    const payment: unknown = data;
+    if (!isRecord(payment) || typeof payment.id !== "string" || payment.status !== "PAID"
+      || typeof payment.amount !== "number" || payment.amount !== Math.round(amount * 100) / 100
+      || (typeof requestId === "string" && payment.id.toLowerCase() !== requestId.toLowerCase())
+      || typeof payment.cancelledUnfinishedOrders !== "number") {
+      return apiErrorResponse("ไม่สามารถยืนยันผลการบันทึก กรุณาตรวจสอบประวัติการรับเงิน", 500, "INTERNAL_ERROR");
+    }
+    return NextResponse.json(payment, { status: 201 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     const errors: Record<string, [string, number]> = {
@@ -178,6 +96,11 @@ export async function POST(
       CANCELLED: ["ไม่สามารถรับเงินจากรายการที่ยกเลิกแล้ว", 409],
       ALREADY_PAID: ["รายการนี้ชำระครบแล้ว", 409],
       OVERPAY: ["จำนวนเงินต้องไม่เกินยอดคงเหลือ", 400],
+      INVALID_AMOUNT: ["จำนวนเงินต้องมากกว่า 0 และไม่เกินสองตำแหน่งทศนิยม", 400],
+      INVALID_METHOD: ["ช่องทางการชำระเงินไม่ถูกต้อง", 400],
+      BOOKING_CLOSED: ["รายการจองนี้ปิดงานแล้ว", 409],
+      PAYMENT_PENDING: ["มีรายการชำระเงินรอตรวจสอบ กรุณาตรวจสอบก่อนรับเงินซ้ำ", 409],
+      REQUEST_CONFLICT: ["คำขอรับเงินนี้เคยถูกใช้แล้ว กรุณาตรวจประวัติการรับเงินก่อนบันทึกใหม่", 409],
     };
     if (errors[message])
       return apiErrorResponse(errors[message][0], errors[message][1], message);

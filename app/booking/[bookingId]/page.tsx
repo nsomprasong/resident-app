@@ -198,11 +198,12 @@ export default function BookingDetailPage() {
     amount: number,
     method: string,
     channelId: string,
+    requestId: string,
   ) => {
     const response = await fetch(`/api/bookings/${bookingId}/payments`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ amount, method, channelId }),
+      body: JSON.stringify({ amount, method, channelId, requestId }),
     });
     const result = (await response.json()) as { message?: string };
     if (!response.ok) throw new Error(result.message);

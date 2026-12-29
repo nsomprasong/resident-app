@@ -1,6 +1,6 @@
 "use client";
 import { Banknote, CircleCheck, Plus, Save, Undo2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useEmployeePermissions } from "@/components/auth/EmployeePermissionsProvider";
 import Modal from "./Modal";
@@ -21,6 +21,7 @@ export default function PayButton({
     paidAmount: number,
     method: Method,
     channelId: string,
+    requestId: string,
   ) => Promise<void>;
   mode?: "payment" | "refund";
 }) {
@@ -36,6 +37,8 @@ export default function PayButton({
   const [newMethod, setNewMethod] = useState<Method>("TRANSFER");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const attemptRef = useRef<{ amount: number; channelId: string; method: Method; requestId: string } | null>(null);
   const loadChannels = async () => {
     const response = await fetch("/api/payment-channels", {
       cache: "no-store",
@@ -65,19 +68,31 @@ export default function PayButton({
     setAdding(false);
   };
   const confirm = async () => {
+    if (savingRef.current) return;
     if (!Number.isFinite(paidAmount) || paidAmount <= 0)
       return setError("กรุณาใส่จำนวนเงินมากกว่า 0 บาท");
     if (paidAmount > amount) return setError("จำนวนเงินต้องไม่เกินยอดคงเหลือ");
     const channel = channels.find((item) => item.id === channelId);
     if (!channel) return setError("กรุณาเลือกช่องทางรับชำระ");
+    if (paidAmount > 99999999.99 || Math.abs(paidAmount * 100 - Math.round(paidAmount * 100)) > 0.00001) {
+      return setError("กรุณาระบุจำนวนเงินไม่เกินสองตำแหน่งทศนิยม");
+    }
+    savingRef.current = true;
     setSaving(true);
     setError("");
     try {
-      await onConfirm?.(paidAmount, channel.method, channel.id);
+      let attempt = attemptRef.current;
+      if (!attempt || attempt.amount !== paidAmount || attempt.channelId !== channel.id || attempt.method !== channel.method) {
+        attempt = { amount: paidAmount, channelId: channel.id, method: channel.method, requestId: crypto.randomUUID() };
+        attemptRef.current = attempt;
+      }
+      await onConfirm?.(paidAmount, channel.method, channel.id, attempt.requestId);
+      attemptRef.current = null;
       setOpen(false);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "บันทึกไม่สำเร็จ");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -106,7 +121,7 @@ export default function PayButton({
       </button>
       <Modal
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={() => { if (!savingRef.current) setOpen(false); }}
         title={refund ? "บันทึกคืนเงิน" : "บันทึกรับชำระเงิน"}
       >
         <div className="space-y-4 text-foreground">
