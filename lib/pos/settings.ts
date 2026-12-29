@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import type { Prisma } from "@/generated/prisma/client";
 
 export type PosSettings = {
   allowNegativeStock: boolean;
@@ -16,8 +17,12 @@ export const defaultPosSettings: PosSettings = {
   storeName: "Resident Hotel Supermarket",
 };
 
-export async function getPosSettings(): Promise<PosSettings> {
-  const rows = await prisma.posSetting.findMany();
+export async function getPosSettings(
+  client: Pick<Prisma.TransactionClient, "posSetting"> = prisma,
+): Promise<PosSettings> {
+  // A request-scoped Worker pool has one connection. When a caller is already
+  // inside a transaction, reuse its client instead of waiting on that pool.
+  const rows = await client.posSetting.findMany();
   const values = new Map(rows.map((row) => [row.key, row.value]));
   return {
     allowNegativeStock: values.get("allowNegativeStock") === true,

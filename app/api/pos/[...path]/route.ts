@@ -211,14 +211,14 @@ export async function POST(request: NextRequest, context: Context) {
     if (path === "stock/receive" || path === "stock/adjust") {
       const delta = numberValue(parsed.body, "quantity");
       const type = path.endsWith("receive") ? PosStockMovementType.RECEIVE : (delta.gte(0) ? PosStockMovementType.ADJUST_IN : PosStockMovementType.ADJUST_OUT);
-      const movement = await prisma.$transaction(async (tx) => applyStockChange(tx, { productId: text(parsed.body, "productId"), delta, type, actorEmployeeId: actor.employeeId, allowNegativeStock: (await getPosSettings()).allowNegativeStock, documentNumber: text(parsed.body, "documentNumber", false), reason: text(parsed.body, "reason", false) }));
+      const movement = await prisma.$transaction(async (tx) => applyStockChange(tx, { productId: text(parsed.body, "productId"), delta, type, actorEmployeeId: actor.employeeId, allowNegativeStock: (await getPosSettings(tx)).allowNegativeStock, documentNumber: text(parsed.body, "documentNumber", false), reason: text(parsed.body, "reason", false) }));
       return NextResponse.json(movement, { status: 201 });
     }
     if (path === "stock/count") {
       const countItems = parsed.body.items;
       if (!Array.isArray(countItems)) throw new Error("INVALID_ITEMS");
       const result = await prisma.$transaction(async (tx) => {
-        const documentNumber = await nextStockDocumentNumber(tx, (await getPosSettings()).receiptPrefix);
+        const documentNumber = await nextStockDocumentNumber(tx, (await getPosSettings(tx)).receiptPrefix);
         const count = await tx.posStockCount.create({ data: { documentNumber, note: text(parsed.body, "note", false) ?? null, actorEmployeeId: actor.employeeId } });
         for (const raw of countItems) {
           if (!isRecord(raw)) throw new Error("INVALID_ITEMS");
@@ -246,7 +246,7 @@ export async function POST(request: NextRequest, context: Context) {
       const hold = await prisma.$transaction(async (tx) =>
         tx.posHold.create({
           data: {
-            holdNumber: await nextHoldNumber(tx, (await getPosSettings()).receiptPrefix),
+            holdNumber: await nextHoldNumber(tx, (await getPosSettings(tx)).receiptPrefix),
             heldById: actor.employeeId,
             shiftId: text(parsed.body, "shiftId", false),
             billDiscount: numberValue(parsed.body, "billDiscount", 0),

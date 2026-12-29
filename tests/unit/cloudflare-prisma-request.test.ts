@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createPrismaRequest, prisma } from "../../lib/prisma";
+import { getPosSettings } from "../../lib/pos/settings";
+import type { Prisma } from "../../generated/prisma/client";
 
 const unusedConnection = "postgresql://local:local@127.0.0.1:5432/postgres";
 
@@ -18,6 +20,20 @@ test("Worker without Hyperdrive fails closed instead of using the VPS connection
   const scope = createPrismaRequest();
   try {
     await assert.rejects(async () => scope.run(() => prisma.room.findMany()), /HYPERDRIVE binding is not configured/);
+  } finally {
+    await scope.close();
+  }
+});
+
+test("POS settings reuse the caller's transaction instead of borrowing another Worker connection", async () => {
+  const scope = createPrismaRequest();
+  const tx = {
+    posSetting: { findMany: async () => [{ key: "receiptPrefix", value: "TEST" }] },
+  } as unknown as Pick<Prisma.TransactionClient, "posSetting">;
+  try {
+    const settings = await scope.run(() => getPosSettings(tx));
+    assert.equal(settings.receiptPrefix, "TEST");
+    assert.equal(settings.allowNegativeStock, false);
   } finally {
     await scope.close();
   }

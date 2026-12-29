@@ -42,7 +42,7 @@ export async function createSale(input: {
     });
     const totals = calculateSaleTotals(computedLines.map(({ line, product }) => ({ quantity: line.quantity, unitPrice: product.sellPrice, discount: line.discount })), input.billDiscount ?? 0);
     if (!sumMoney(input.payments.map((payment) => payment.amount)).equals(totals.netTotal)) throw new Error("PAYMENT_TOTAL_MISMATCH");
-    const settings = await getPosSettings();
+    const settings = await getPosSettings(tx);
     const receiptNumber = await nextReceiptNumber(tx, settings.receiptPrefix);
     const sale = await tx.posSale.create({
       data: {
