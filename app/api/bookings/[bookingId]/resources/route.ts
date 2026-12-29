@@ -1,21 +1,12 @@
-import { BookingStatus, ChargeType, RoomStatus } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
+  isRecord,
   readJsonObject,
   validationErrorResponse,
   type ValidationIssue,
 } from "@/lib/api/validation";
 import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
 import { createClient } from "@/lib/supabase/server";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import {
-  activeBookingConflictStatuses,
-  bookableRaftStatuses,
-  bookableRoomStatuses,
-  bookingNightOverlapWhere,
-} from "@/lib/bookings/availability";
-import { acquireBookingResourceLocks } from "@/lib/bookings/resource-locks";
-import { prisma } from "@/lib/prisma";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function POST(request: NextRequest, { params }: { params: Promise<{ bookingId: string }> }) {
@@ -167,7 +158,6 @@ export async function PATCH(
     const authorization = await authorizeCurrentUser("resource.manage");
     if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
     if (authorization.status !== "authorized") return apiErrorResponse("ไม่มีสิทธิ์แก้ไขห้องหรือแพ", 403, "FORBIDDEN");
-    const currentUser = authorization.currentUser;
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -213,343 +203,32 @@ export async function PATCH(
       );
     }
 
-    const desiredRooms = nextRooms!;
-    const desiredRafts = nextRafts!;
-    const nextRoomIds = desiredRooms.map((item) => item.id);
-    const nextRaftIds = desiredRafts.map((item) => item.id);
-    const roomExtraMap = new Map(
-      desiredRooms.map((item) => [item.id, item.isExtra]),
-    );
-    const raftExtraMap = new Map(
-      desiredRafts.map((item) => [item.id, item.isExtra]),
-    );
-
-    const result = await prisma.$transaction(async (tx) => {
-      await acquireBookingResourceLocks(tx, {
-        roomIds: nextRoomIds,
-        raftIds: nextRaftIds,
-      });
-
-      const booking = await tx.booking.findUnique({
-        where: { id: bookingId },
-        include: {
-          rooms: { include: { room: true, inspection: true } },
-          rafts: { include: { raft: true } },
-        },
-      });
-      if (!booking) throw new Error("NOT_FOUND");
-      if (
-        booking.status === BookingStatus.CHECKED_OUT ||
-        booking.status === BookingStatus.CANCELLED
-      ) {
-        throw new Error("BOOKING_CLOSED");
-      }
-
-      const isGroup = Boolean(booking.tourGroupId);
-      const resolveExtra = (requested: boolean) => (isGroup ? requested : true);
-
-      const currentRoomIds = booking.rooms.map((item) => item.roomId);
-      const currentRaftIds = booking.rafts.map((item) => item.raftId);
-      const removeRoomIds = currentRoomIds.filter(
-        (id) => !nextRoomIds.includes(id),
-      );
-      const addRoomIds = nextRoomIds.filter(
-        (id) => !currentRoomIds.includes(id),
-      );
-      const keepRoomIds = nextRoomIds.filter((id) =>
-        currentRoomIds.includes(id),
-      );
-      const removeRaftIds = currentRaftIds.filter(
-        (id) => !nextRaftIds.includes(id),
-      );
-      const addRaftIds = nextRaftIds.filter(
-        (id) => !currentRaftIds.includes(id),
-      );
-      const keepRaftIds = nextRaftIds.filter((id) =>
-        currentRaftIds.includes(id),
-      );
-
-      const nights = Math.max(
-        1,
-        Math.ceil(
-          (booking.checkOut.getTime() - booking.checkIn.getTime()) /
-            86_400_000,
-        ),
-      );
-
-      let flagChanges = 0;
-
-      await acquireBookingResourceLocks(tx, {
-        roomIds: [...removeRoomIds, ...addRoomIds, ...keepRoomIds],
-        raftIds: [...removeRaftIds, ...addRaftIds, ...keepRaftIds],
-      });
-
-      if (removeRoomIds.length) {
-        const removing = booking.rooms.filter((item) =>
-          removeRoomIds.includes(item.roomId),
-        );
-        for (const item of removing) {
-          const adjust =
-            item.isExtra || !isGroup ? Number(item.rate) * nights : 0;
-          if (adjust > 0) {
-            await tx.charge.create({
-              data: {
-                bookingId,
-                type: ChargeType.ROOM,
-                description: `ลบห้อง ${item.room.number}`,
-                amount: -adjust,
-              },
-            });
-          }
-        }
-        await tx.bookingRoom.deleteMany({
-          where: { bookingId, roomId: { in: removeRoomIds } },
-        });
-        if (booking.status === BookingStatus.CHECKED_IN) {
-          await tx.room.updateMany({
-            where: { id: { in: removeRoomIds } },
-            data: { status: RoomStatus.AVAILABLE },
-          });
-        }
-      }
-
-      if (removeRaftIds.length) {
-        const removing = booking.rafts.filter((item) =>
-          removeRaftIds.includes(item.raftId),
-        );
-        for (const item of removing) {
-          const adjust =
-            item.isExtra || !isGroup ? Number(item.rate) * nights : 0;
-          if (adjust > 0) {
-            await tx.charge.create({
-              data: {
-                bookingId,
-                type: ChargeType.RAFT,
-                description: `ลบแพ ${item.raft.name}`,
-                amount: -adjust,
-              },
-            });
-          }
-        }
-        await tx.bookingRaft.deleteMany({
-          where: { bookingId, raftId: { in: removeRaftIds } },
-        });
-      }
-
-      for (const roomId of keepRoomIds) {
-        const current = booking.rooms.find((item) => item.roomId === roomId);
-        if (!current) continue;
-        const nextExtra = resolveExtra(roomExtraMap.get(roomId) ?? current.isExtra);
-        if (current.isExtra === nextExtra) continue;
-        flagChanges += 1;
-        await tx.bookingRoom.update({
-          where: { id: current.id },
-          data: { isExtra: nextExtra },
-        });
-        const amount = Number(current.rate) * nights;
-        if (nextExtra) {
-          await tx.charge.create({
-            data: {
-              bookingId,
-              type: ChargeType.ROOM,
-              description: `คิดเพิ่มห้อง ${current.room.number} · ${nights} คืน`,
-              amount,
-            },
-          });
-        } else {
-          await tx.charge.create({
-            data: {
-              bookingId,
-              type: ChargeType.ROOM,
-              description: `ย้ายห้อง ${current.room.number} เข้าแพ็กเกจเหมา`,
-              amount: -amount,
-            },
-          });
-        }
-      }
-
-      for (const raftId of keepRaftIds) {
-        const current = booking.rafts.find((item) => item.raftId === raftId);
-        if (!current) continue;
-        const nextExtra = resolveExtra(raftExtraMap.get(raftId) ?? current.isExtra);
-        if (current.isExtra === nextExtra) continue;
-        flagChanges += 1;
-        await tx.bookingRaft.update({
-          where: { id: current.id },
-          data: { isExtra: nextExtra },
-        });
-        const amount = Number(current.rate) * nights;
-        if (nextExtra) {
-          await tx.charge.create({
-            data: {
-              bookingId,
-              type: ChargeType.RAFT,
-              description: `คิดเพิ่มแพ ${current.raft.name} · ${nights} คืน`,
-              amount,
-            },
-          });
-        } else {
-          await tx.charge.create({
-            data: {
-              bookingId,
-              type: ChargeType.RAFT,
-              description: `ย้ายแพ ${current.raft.name} เข้าแพ็กเกจเหมา`,
-              amount: -amount,
-            },
-          });
-        }
-      }
-
-      if (addRoomIds.length) {
-        const rooms = await tx.room.findMany({
-          where: { id: { in: addRoomIds } },
-          include: { roomType: true },
-        });
-        if (rooms.length !== addRoomIds.length) throw new Error("NOT_FOUND_RESOURCE");
-        if (rooms.some((room) => !bookableRoomStatuses.includes(room.status))) {
-          throw new Error("ROOM_NOT_AVAILABLE");
-        }
-        const roomConflict = await tx.bookingRoom.findFirst({
-          where: {
-            roomId: { in: addRoomIds },
-            bookingId: { not: bookingId },
-            booking: {
-              status: { in: activeBookingConflictStatuses },
-              ...bookingNightOverlapWhere(booking.checkIn, booking.checkOut),
-            },
-          },
-          include: { room: true },
-        });
-        if (roomConflict) {
-          throw new Error(`ROOM_CONFLICT:${roomConflict.room.number}`);
-        }
-
-        const roomPayload = rooms.map((room) => {
-          const isExtra = resolveExtra(roomExtraMap.get(room.id) ?? true);
-          return {
-            room,
-            isExtra,
-            amount: Number(room.roomType.basePrice) * nights,
-          };
-        });
-
-        await tx.bookingRoom.createMany({
-          data: roomPayload.map(({ room, isExtra }) => ({
-            bookingId,
-            roomId: room.id,
-            rate: room.roomType.basePrice,
-            isExtra,
-          })),
-        });
-
-        const extraRooms = roomPayload.filter((item) => item.isExtra);
-        if (extraRooms.length) {
-          await tx.charge.create({
-            data: {
-              bookingId,
-              type: ChargeType.ROOM,
-              description: `เพิ่มห้องพักคิดเพิ่ม ${extraRooms.length} ห้อง · ${nights} คืน`,
-              amount: extraRooms.reduce((sum, item) => sum + item.amount, 0),
-            },
-          });
-        }
-
-        if (booking.status === BookingStatus.CHECKED_IN) {
-          await tx.room.updateMany({
-            where: { id: { in: addRoomIds } },
-            data: { status: RoomStatus.OCCUPIED },
-          });
-          const added = await tx.bookingRoom.findMany({
-            where: { bookingId, roomId: { in: addRoomIds } },
-            select: { id: true },
-          });
-          await tx.roomInspection.createMany({
-            data: added.map((item) => ({ bookingRoomId: item.id })),
-          });
-        }
-      }
-
-      if (addRaftIds.length) {
-        const rafts = await tx.raft.findMany({
-          where: { id: { in: addRaftIds } },
-        });
-        if (rafts.length !== addRaftIds.length) throw new Error("NOT_FOUND_RESOURCE");
-        if (rafts.some((raft) => !bookableRaftStatuses.includes(raft.status))) {
-          throw new Error("RAFT_NOT_AVAILABLE");
-        }
-        const raftConflict = await tx.bookingRaft.findFirst({
-          where: {
-            raftId: { in: addRaftIds },
-            bookingId: { not: bookingId },
-            booking: {
-              status: { in: activeBookingConflictStatuses },
-              ...bookingNightOverlapWhere(booking.checkIn, booking.checkOut),
-            },
-          },
-          include: { raft: true },
-        });
-        if (raftConflict) {
-          throw new Error(`RAFT_CONFLICT:${raftConflict.raft.number}`);
-        }
-
-        const raftPayload = rafts.map((raft) => {
-          const isExtra = resolveExtra(raftExtraMap.get(raft.id) ?? true);
-          return {
-            raft,
-            isExtra,
-            amount: Number(raft.basePrice) * nights,
-          };
-        });
-
-        await tx.bookingRaft.createMany({
-          data: raftPayload.map(({ raft, isExtra }) => ({
-            bookingId,
-            raftId: raft.id,
-            rate: raft.basePrice,
-            isExtra,
-          })),
-        });
-
-        const extraRafts = raftPayload.filter((item) => item.isExtra);
-        if (extraRafts.length) {
-          await tx.charge.create({
-            data: {
-              bookingId,
-              type: ChargeType.RAFT,
-              description: `เพิ่มแพคิดเพิ่ม ${extraRafts.length} หลัง · ${nights} คืน`,
-              amount: extraRafts.reduce((sum, item) => sum + item.amount, 0),
-            },
-          });
-        }
-      }
-
-      return {
-        removedRooms: removeRoomIds.length,
-        addedRooms: addRoomIds.length,
-        removedRafts: removeRaftIds.length,
-        addedRafts: addRaftIds.length,
-        pricingFlagChanges: flagChanges,
-      };
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_replace_booking_resources", {
+      p_booking_id: bookingId,
+      p_rooms: nextRooms,
+      p_rafts: nextRafts,
     });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "BOOKING_RESOURCES_UPDATED",
-      entityType: "BOOKING",
-      entityId: bookingId,
-      metadata: result,
-    });
-
-    return NextResponse.json({ success: true, ...result });
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์แก้ไขห้องหรือแพ", 403, "FORBIDDEN");
+    if (error?.code === "22P02") return apiErrorResponse("ไม่พบห้องหรือแพที่เลือก", 400, "NOT_FOUND_RESOURCE");
+    if (error?.code === "P0002" || error?.code === "22023") throw new Error(error.message);
+    if (error) {
+      console.error("Booking resource replacement RPC failed", error.code);
+      return apiErrorResponse("ไม่สามารถอัปเดตห้องหรือแพได้", 500, "INTERNAL_ERROR");
+    }
+    const result: unknown = data;
+    const keys = ["removedRooms", "addedRooms", "removedRafts", "addedRafts", "pricingFlagChanges"] as const;
+    if (!isRecord(result) || keys.some((key) => typeof result[key] !== "number" || !Number.isInteger(result[key]) || result[key] < 0)) {
+      return apiErrorResponse("ไม่สามารถอัปเดตห้องหรือแพได้", 500, "INTERNAL_ERROR");
+    }
+    return NextResponse.json({ success: true, ...Object.fromEntries(keys.map((key) => [key, result[key]])) });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     const labels: Record<string, [string, number]> = {
       NOT_FOUND: ["ไม่พบรายการจอง", 404],
       BOOKING_CLOSED: ["รายการจองนี้ปิดแล้ว", 400],
       NOT_FOUND_RESOURCE: ["ไม่พบห้องหรือแพที่เลือก", 400],
+      INSPECTION_HISTORY: ["ไม่สามารถถอดห้องที่มีประวัติการตรวจห้องหรือค่าใช้จ่ายแล้ว", 409],
       ROOM_NOT_AVAILABLE: ["ห้องที่เลือกไม่พร้อมใช้งาน", 409],
       RAFT_NOT_AVAILABLE: ["แพที่เลือกไม่พร้อมใช้งาน", 409],
     };
