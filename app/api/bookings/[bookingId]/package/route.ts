@@ -5,17 +5,13 @@ import {
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { createClient } from "@/lib/supabase/server";
 import { parseGroupPackageInput } from "@/lib/bookings/group-package";
 import {
-  StayResourceConflictError,
-  applyBookingStayUpdate,
   parseStayDatesInput,
   parseStayResourceFlags,
 } from "@/lib/bookings/stay-update";
-import { acquireBookingFinancialLock } from "@/lib/payments/financial-locks";
-import { calculateBookingFinancialSummary } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
 
 type RouteContext = {
@@ -25,7 +21,9 @@ type RouteContext = {
 export async function PATCH(request: NextRequest, context: RouteContext) {
   try {
     const { bookingId } = await context.params;
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("booking.write");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized") return apiErrorResponse("ไม่มีสิทธิ์แก้ไขการจอง", 403, "FORBIDDEN");
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -70,115 +68,36 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       pricePerPerson = packageInput.pricePerPerson;
     }
 
-    const updated = await prisma.$transaction(async (tx) => {
-      await acquireBookingFinancialLock(tx, bookingId);
-      const stay = await applyBookingStayUpdate(tx, bookingId, {
-        checkIn: dates.checkIn,
-        checkOut: dates.checkOut,
-        guestCount,
-        pricePerPerson,
-        enforceFutureCheckIn: true,
-        rooms:
-          parsed.body.rooms !== undefined ? roomsParsed.items : undefined,
-        rafts:
-          parsed.body.rafts !== undefined ? raftsParsed.items : undefined,
-      });
-
-      const summarySource = await tx.booking.findUnique({
-        where: { id: bookingId },
-        select: {
-          charges: {
-            select: { id: true, type: true, description: true, amount: true },
-          },
-          payments: { select: { amount: true, status: true } },
-          paymentRefunds: { select: { amount: true } },
-          orders: {
-            where: { status: { not: "CANCELLED" } },
-            select: {
-              items: {
-                select: { unitPrice: true, quantity: true, isExtra: true },
-              },
-            },
-          },
-        },
-      });
-      if (!summarySource) throw new Error("NOT_FOUND");
-
-      const financialSummary = calculateBookingFinancialSummary({
-        charges: summarySource.charges,
-        orders: summarySource.orders,
-        payments: summarySource.payments,
-        paymentRefunds: summarySource.paymentRefunds,
-      });
-
-      return {
-        stay,
-        charges: summarySource.charges.map((item) => ({
-          id: item.id,
-          type: item.type,
-          title: item.description,
-          price: Number(item.amount),
-        })),
-        totals: {
-          charges: financialSummary.chargeTotal,
-          orders: financialSummary.extraOrderTotal,
-          paid: financialSummary.netPaidTotal,
-          pending: financialSummary.pendingTotal,
-          grand: financialSummary.grandTotal,
-          outstanding: financialSummary.outstandingTotal,
-        },
-      };
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_update_booking_stay", {
+      p_booking_id: bookingId,
+      p_start: dates.checkInText,
+      p_end: dates.checkOutText,
+      p_guest_count: guestCount ?? null,
+      p_price: pricePerPerson ?? null,
+      p_rooms: parsed.body.rooms !== undefined ? roomsParsed.items : null,
+      p_rafts: parsed.body.rafts !== undefined ? raftsParsed.items : null,
     });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "BOOKING_STAY_UPDATED",
-      entityType: "BOOKING",
-      entityId: bookingId,
-      metadata: {
-        checkIn: updated.stay.checkIn,
-        checkOut: updated.stay.checkOut,
-        previousCheckIn: updated.stay.previousCheckIn,
-        previousCheckOut: updated.stay.previousCheckOut,
-        previousNights: updated.stay.previousNights,
-        nextNights: updated.stay.nextNights,
-        deltaNights: updated.stay.deltaNights,
-        guestCount: updated.stay.guestCount,
-        pricePerPerson: updated.stay.pricePerPerson,
-        previousGuestCount: updated.stay.previousGuestCount,
-        previousPricePerPerson: updated.stay.previousPricePerPerson,
-        nightChargeCount: updated.stay.nightChargeCount,
-        replacedResources: updated.stay.replacedResources,
-      },
-    });
-
-    return NextResponse.json({
-      success: true,
-      checkIn: updated.stay.checkIn,
-      checkOut: updated.stay.checkOut,
-      nights: updated.stay.nextNights,
-      deltaNights: updated.stay.deltaNights,
-      guestCount: updated.stay.guestCount,
-      pricePerPerson: updated.stay.pricePerPerson,
-      amount: updated.stay.packageAmount,
-      charges: updated.charges,
-      totals: updated.totals,
-    });
-  } catch (error) {
-    if (error instanceof StayResourceConflictError) {
-      return NextResponse.json(
-        {
-          message: "ห้อง/แพบางรายการไม่ว่างในช่วงวันใหม่ กรุณาเลือกใหม่",
-          code: "RESOURCE_CONFLICT",
-          conflicts: error.payload.conflicts,
-          keepable: error.payload.keepable,
-        },
-        { status: 409 },
-      );
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์แก้ไขการจอง", 403, "FORBIDDEN");
+    if (error?.code === "22P02" || error?.code === "22008" || error?.code === "22007" || error?.code === "22003") {
+      return apiErrorResponse("ข้อมูลวันเข้าพัก ห้อง/แพ หรือราคาไม่ถูกต้อง", 400, "INVALID_INPUT");
     }
+    if (error?.code === "P0002" || error?.code === "22023") throw new Error(error.message);
+    if (error) {
+      console.error("Booking stay update RPC failed", error.code);
+      return apiErrorResponse("ไม่สามารถแก้ไขวันเข้าพัก/ราคาเหมาได้", 500, "INTERNAL_ERROR");
+    }
+    if (data?.success === false && data?.code === "RESOURCE_CONFLICT") {
+      return NextResponse.json({
+        message: "ห้อง/แพบางรายการไม่ว่างในช่วงวันใหม่ กรุณาเลือกใหม่",
+        code: data.code,
+        conflicts: data.conflicts,
+        keepable: data.keepable,
+      }, { status: 409 });
+    }
+    if (data?.success !== true) return apiErrorResponse("ไม่สามารถแก้ไขวันเข้าพัก/ราคาเหมาได้", 500, "INTERNAL_ERROR");
+    return NextResponse.json(data);
+  } catch (error) {
     if (error instanceof Error) {
       if (error.message === "NOT_FOUND") {
         return apiErrorResponse("ไม่พบรายการจอง", 404, "NOT_FOUND");
@@ -217,6 +136,12 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
           409,
           "RESOURCE_UNAVAILABLE",
         );
+      }
+      if (error.message === "INSPECTION_HISTORY") {
+        return apiErrorResponse("ไม่สามารถนำห้องที่มีประวัติการตรวจออกจากรายการจองได้", 409, "INSPECTION_HISTORY");
+      }
+      if (error.message === "INVALID_DATES") {
+        return apiErrorResponse("กรุณาระบุวันที่เข้าพักให้ถูกต้อง", 400, "INVALID_DATES");
       }
       if (error.message === "NOT_FOUND_RESOURCE") {
         return apiErrorResponse("ไม่พบห้องหรือแพที่เลือก", 404, "NOT_FOUND");

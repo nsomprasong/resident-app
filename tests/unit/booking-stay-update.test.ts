@@ -30,6 +30,12 @@ describe("booking stay update", () => {
     );
   });
 
+  it("rejects normalized invalid calendar dates", () => {
+    assert.equal(parseStayDatesInput({ checkIn: "2026-02-30", checkOut: "2026-03-05" }).ok, false);
+    assert.equal(parseStayDatesInput({ checkIn: "2026-7-1", checkOut: "2026-07-05" }).ok, false);
+    assert.equal(parseStayDatesInput({ checkIn: "2028-02-29", checkOut: "2028-03-01" }).ok, true);
+  });
+
   it("formats night delta charge descriptions", () => {
     assert.equal(
       formatNightDeltaDescription("room", "12", 1),

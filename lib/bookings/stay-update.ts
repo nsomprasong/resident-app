@@ -97,6 +97,10 @@ export function parseStayDatesInput(body: {
   if (
     Number.isNaN(checkIn.getTime()) ||
     Number.isNaN(checkOut.getTime()) ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(checkInText) ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(checkOutText) ||
+    checkIn.toISOString().slice(0, 10) !== checkInText ||
+    checkOut.toISOString().slice(0, 10) !== checkOutText ||
     checkOut <= checkIn
   ) {
     return {
