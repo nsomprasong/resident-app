@@ -2,19 +2,19 @@
 
 ## Task
 
-Fix attendance clock display timezone (Bangkok)
+Migrate the existing VPS deployment to a separate Cloudflare Workers preview without changing production DNS or the existing database.
 
 ## Status
 
-COMPLETED
+IN_PROGRESS — code and local checks completed; GitHub repository access granted. Live Cloudflare preview and production cutover not verified.
 
 ## Evidence
 
-- Clock-in/out display uses `formatAttendanceClockTime` (Asia/Bangkok)
-- Schedule times still use wall-clock UTC via `formatShiftWallClockTime`
-- Unit: `tests/unit/date-format.test.ts` covers 04:05Z → 11:05
+- vinext compatibility check: 92%; the CommonJS lint-config issue was addressed. Image resizing is not enabled on the preview.
+- Cloudflare configuration, Vite build, request-scoped Prisma with cache-disabled Hyperdrive intended for live data, lazy VPS fallback. No database schema changes.
+- Local Worker build and smoke: health 200, unauthenticated bookings API 401, login 200, dashboard redirects to login. No live database was contacted.
+- Unit tests: 220/220 passed; typecheck and lint passed (5 existing warnings); both Next.js and Cloudflare builds passed with dummy build-time variables. Dashboard is force-dynamic to avoid prerendering sensitive live metrics.
 
 ## Next Action
 
-—
-
+Publish and deploy the verified `migration/cloudflare` branch as `resident-app-preview`, not the production hostname. Configure real Supabase public URL/publishable key at build and runtime; set cache-disabled Hyperdrive binding `HYPERDRIVE_ID` using the existing DB role and preserve server-only Supabase service role, support-account list and password ticket signing secret. Set a non-production dummy `DIRECT_URL` for Prisma client generation only — do not run migrations. Verify authenticated RBAC, authorization, read-after-write consistency, booking/payment, reports, storage and integration flows using a dedicated test environment/user. Do not change DNS or stop VPS until verified and approved.

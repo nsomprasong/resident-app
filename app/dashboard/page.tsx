@@ -19,6 +19,9 @@ import {
 import { calculateNetRevenue, calculateRate } from "@/lib/dashboard/metrics";
 import { prisma } from "@/lib/prisma";
 
+// Live occupancy and financial metrics must never be generated at build time.
+export const dynamic = "force-dynamic";
+
 function formatCurrency(value: number) {
   return new Intl.NumberFormat("th-TH", {
     style: "currency",
