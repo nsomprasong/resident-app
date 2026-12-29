@@ -1,21 +1,22 @@
 import {
   BookingStatus,
   InspectionStatus,
-  RoomStatus,
 } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
+  isRecord,
   readJsonObject,
   validationErrorResponse,
   type ValidationIssue,
 } from "@/lib/api/validation";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
 import { recordAuditLog } from "@/lib/audit/audit-log";
 import { compareRoomsByZoneAndNumber } from "@/lib/bookings/room-sort";
 import { cancelUnfinishedOrdersForBooking } from "@/lib/orders/kitchen-workflow";
 import { acquireBookingFinancialLock } from "@/lib/payments/financial-locks";
 import { calculateBookingFinancialSummary } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
+import { createClient } from "@/lib/supabase/server";
 import { NextRequest, NextResponse } from "next/server";
 const labels: Record<BookingStatus, string> = {
   PENDING: "รอดำเนินการ",
@@ -243,7 +244,14 @@ export async function PATCH(
 ) {
   try {
     const { bookingId } = await params;
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("booking.lifecycle");
+    if (authorization.status === "unauthenticated") {
+      return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    }
+    if (authorization.status !== "authorized") {
+      return apiErrorResponse("ไม่มีสิทธิ์เปลี่ยนสถานะการจอง", 403, "FORBIDDEN");
+    }
+    const currentUser = authorization.currentUser;
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -329,73 +337,30 @@ export async function PATCH(
       });
     }
     const status = statusValue as BookingStatus;
-    const updated = await prisma.$transaction(async (tx) => {
-      const booking = await tx.booking.findUnique({
-        where: { id: bookingId },
-        include: { rooms: { include: { inspection: true } } },
-      });
-      if (!booking) throw new Error("NOT_FOUND");
-      const previousStatus = booking.status;
-      if (!transitions[booking.status].includes(status))
-        throw new Error("INVALID_TRANSITION");
-      const roomIds = booking.rooms.map((item) => item.roomId);
-      if (status === BookingStatus.CHECKED_IN)
-        await tx.room.updateMany({
-          where: { id: { in: roomIds } },
-          data: { status: RoomStatus.OCCUPIED },
-        });
-      if (status === BookingStatus.CHECKED_OUT) {
-        await tx.room.updateMany({
-          where: { id: { in: roomIds } },
-          data: { status: RoomStatus.CLEANING },
-        });
-        const missing = booking.rooms.filter((item) => !item.inspection);
-        if (missing.length)
-          await tx.roomInspection.createMany({
-            data: missing.map((item) => ({ bookingRoomId: item.id })),
-          });
-      }
-      if (status === BookingStatus.CANCELLED)
-        await tx.room.updateMany({
-          where: { id: { in: roomIds } },
-          data: { status: RoomStatus.AVAILABLE },
-        });
-      const updatedBooking = await tx.booking.update({
-        where: { id: bookingId },
-        data: { status },
-        select: { id: true, status: true },
-      });
-
-      let cancelledUnfinishedOrders = 0;
-      if (status === BookingStatus.CHECKED_OUT) {
-        const cancelled = await cancelUnfinishedOrdersForBooking(tx, bookingId);
-        cancelledUnfinishedOrders = cancelled.count;
-      }
-
-      return {
-        updatedBooking,
-        previousStatus,
-        cancelledUnfinishedOrders,
-      };
+    // The operation's private DB role may change lifecycle fields only. It
+    // independently verifies the authenticated user's live RBAC/session epoch.
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_change_booking_status", {
+      p_booking_id: bookingId,
+      p_status: status,
     });
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "BOOKING_STATUS_CHANGED",
-      entityType: "BOOKING",
-      entityId: updated.updatedBooking.id,
-      metadata: {
-        bookingId,
-        previousStatus: updated.previousStatus,
-        status: updated.updatedBooking.status,
-        cancelledUnfinishedOrders: updated.cancelledUnfinishedOrders,
-      },
-    });
+    if (error?.code === "P0002" || error?.code === "22P02") throw new Error("NOT_FOUND");
+    if (error?.code === "22023") throw new Error("INVALID_TRANSITION");
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์เปลี่ยนสถานะการจอง", 403, "FORBIDDEN");
+    if (error) {
+      console.error("Booking lifecycle RPC failed", error.code);
+      return apiErrorResponse("ไม่สามารถเปลี่ยนสถานะได้", 500, "INTERNAL_ERROR");
+    }
+    const updated: unknown = data;
+    if (!isRecord(updated) || typeof updated.id !== "string" || updated.id.toLowerCase() !== bookingId.toLowerCase()
+      || updated.status !== status || typeof updated.cancelledUnfinishedOrders !== "number"
+      || !Number.isInteger(updated.cancelledUnfinishedOrders) || updated.cancelledUnfinishedOrders < 0) {
+      return apiErrorResponse("ไม่สามารถเปลี่ยนสถานะได้", 500, "INTERNAL_ERROR");
+    }
     return NextResponse.json({
-      ...updated.updatedBooking,
-      statusLabel: labels[updated.updatedBooking.status],
+      id: updated.id,
+      status,
+      statusLabel: labels[status],
       cancelledUnfinishedOrders: updated.cancelledUnfinishedOrders,
     });
   } catch (error) {
