@@ -1,23 +1,17 @@
-import {
-  BookingStatus,
-  ChargeType,
-  OrderStatus,
-} from "@/generated/prisma/client";
 import { NextRequest, NextResponse } from "next/server";
 
 import {
   apiErrorResponse,
+  isRecord,
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
 import { getCurrentUser } from "@/lib/auth/current-user";
 import {
-  bookingNights,
   parsePricingFlagInputs,
 } from "@/lib/bookings/pricing-flags";
-import { acquireBookingFinancialLock } from "@/lib/payments/financial-locks";
-import { calculateBookingFinancialSummary } from "@/lib/payments/financial-summary";
+import { createClient } from "@/lib/supabase/server";
+import { calculateBookingFinancialSummary, calculateManualRefundable } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
 
 type RouteContext = {
@@ -28,7 +22,12 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
   try {
     const { bookingId } = await context.params;
     const currentUser = await getCurrentUser();
-    const permissions = currentUser?.employee?.role?.permissions ?? [];
+    if (!currentUser) return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    const employee = currentUser.employee;
+    if (!employee?.isActive || employee.mustResetPassword || !employee.role?.isActive) {
+      return apiErrorResponse("ไม่มีสิทธิ์แก้ไขการคิดเงิน", 403, "FORBIDDEN");
+    }
+    const permissions = employee.role.permissions;
     const canResource = permissions.includes("resource.manage");
     const canOrder = permissions.includes("order.write");
 
@@ -72,262 +71,110 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       );
     }
 
-    const result = await prisma.$transaction(async (tx) => {
-      await acquireBookingFinancialLock(tx, bookingId);
-
-      const booking = await tx.booking.findUnique({
-        where: { id: bookingId },
-        select: {
-          id: true,
-          status: true,
-          closedAt: true,
-          tourGroupId: true,
-          checkIn: true,
-          checkOut: true,
-          rooms: {
-            include: { room: { select: { number: true } } },
-          },
-          rafts: {
-            include: { raft: { select: { name: true } } },
-          },
-        },
-      });
-
-      if (!booking) throw new Error("NOT_FOUND");
-      if (
-        booking.status === BookingStatus.CHECKED_OUT ||
-        booking.status === BookingStatus.CANCELLED ||
-        booking.closedAt
-      ) {
-        throw new Error("BOOKING_CLOSED");
-      }
-      if (!booking.tourGroupId) throw new Error("NOT_GROUP");
-
-      const nights = bookingNights(booking.checkIn, booking.checkOut);
-      const roomById = new Map(booking.rooms.map((item) => [item.roomId, item]));
-      const raftById = new Map(booking.rafts.map((item) => [item.raftId, item]));
-
-      const updatedRooms: Array<{ id: string; isExtra: boolean }> = [];
-      const updatedRafts: Array<{ id: string; isExtra: boolean }> = [];
-      const updatedOrderItems: Array<{
-        id: string;
-        isExtra: boolean;
-        price: number;
-      }> = [];
-      const chargeCreates: Array<{
-        bookingId: string;
-        type: ChargeType;
-        description: string;
-        amount: number;
-      }> = [];
-
-      for (const item of rooms) {
-        const current = roomById.get(item.id);
-        if (!current) throw new Error(`ROOM_NOT_IN_BOOKING:${item.id}`);
-        if (current.isExtra === item.isExtra) continue;
-        await tx.bookingRoom.update({
-          where: { id: current.id },
-          data: { isExtra: item.isExtra },
-        });
-        const amount = Number(current.rate) * nights;
-        chargeCreates.push({
-          bookingId,
-          type: ChargeType.ROOM,
-          description: item.isExtra
-            ? `คิดเพิ่มห้อง ${current.room.number} · ${nights} คืน`
-            : `ย้ายห้อง ${current.room.number} เข้าแพ็กเกจเหมา`,
-          amount: item.isExtra ? amount : -amount,
-        });
-        updatedRooms.push({ id: item.id, isExtra: item.isExtra });
-      }
-
-      for (const item of rafts) {
-        const current = raftById.get(item.id);
-        if (!current) throw new Error(`RAFT_NOT_IN_BOOKING:${item.id}`);
-        if (current.isExtra === item.isExtra) continue;
-        await tx.bookingRaft.update({
-          where: { id: current.id },
-          data: { isExtra: item.isExtra },
-        });
-        const amount = Number(current.rate) * nights;
-        chargeCreates.push({
-          bookingId,
-          type: ChargeType.RAFT,
-          description: item.isExtra
-            ? `คิดเพิ่มแพ ${current.raft.name} · ${nights} คืน`
-            : `ย้ายแพ ${current.raft.name} เข้าแพ็กเกจเหมา`,
-          amount: item.isExtra ? amount : -amount,
-        });
-        updatedRafts.push({ id: item.id, isExtra: item.isExtra });
-      }
-
-      if (orderItems.length) {
-        const existingItems = await tx.orderItem.findMany({
-          where: {
-            id: { in: orderItems.map((item) => item.id) },
-            order: { bookingId },
-          },
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_update_booking_pricing", {
+      p_booking_id: bookingId, p_rooms: rooms, p_rafts: rafts, p_items: orderItems,
+    });
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์แก้ไขการคิดเงิน", 403, "FORBIDDEN");
+    if (error?.code === "22023" || error?.code === "P0002") throw new Error(error.message);
+    if (error?.code === "22P02" || error?.code === "22003") throw new Error("INVALID_INPUT");
+    if (error || !isRecord(data) || data.success !== true ||
+      !Array.isArray(data.rooms) || !Array.isArray(data.rafts) || !Array.isArray(data.orderItems)) {
+      console.error("Booking pricing RPC failed", error?.code);
+      return apiErrorResponse("ไม่สามารถยืนยันผล กรุณาโหลดรายการจองใหม่", 500, "INTERNAL_ERROR");
+    }
+    // Mutation and audit are already committed atomically. Read current details
+    // via the existing read-only Prisma role; a read failure must not replay writes.
+    const summarySource = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        charges: {
           select: {
             id: true,
-            isExtra: true,
-            quantity: true,
-            unitPrice: true,
-            order: { select: { status: true } },
-          },
-        });
-        if (existingItems.length !== orderItems.length) {
-          throw new Error("ORDER_ITEM_NOT_FOUND");
-        }
-        const itemById = new Map(existingItems.map((item) => [item.id, item]));
-        for (const item of orderItems) {
-          const current = itemById.get(item.id);
-          if (!current) throw new Error("ORDER_ITEM_NOT_FOUND");
-          if (current.order.status !== OrderStatus.PENDING) {
-            throw new Error("ORDER_LOCKED");
-          }
-          if (current.isExtra === item.isExtra) {
-            updatedOrderItems.push({
-              id: item.id,
-              isExtra: item.isExtra,
-              price: item.isExtra
-                ? Number(current.unitPrice) * current.quantity
-                : 0,
-            });
-            continue;
-          }
-          await tx.orderItem.update({
-            where: { id: item.id },
-            data: { isExtra: item.isExtra },
-          });
-          updatedOrderItems.push({
-            id: item.id,
-            isExtra: item.isExtra,
-            price: item.isExtra
-              ? Number(current.unitPrice) * current.quantity
-              : 0,
-          });
-        }
-      }
-
-      if (chargeCreates.length) {
-        await tx.charge.createMany({ data: chargeCreates });
-      }
-
-      const summarySource = await tx.booking.findUnique({
-        where: { id: bookingId },
-        select: {
-          charges: {
-            select: {
-              id: true,
-              type: true,
-              description: true,
-              amount: true,
-              inspection: {
-                select: {
-                  id: true,
-                  notes: true,
-                  items: {
-                    orderBy: { createdAt: "asc" },
-                    select: {
-                      id: true,
-                      catalogId: true,
-                      type: true,
-                      description: true,
-                      quantity: true,
-                      unitPrice: true,
-                      imageUrl: true,
-                    },
-                  },
-                  bookingRoom: {
-                    select: { room: { select: { number: true } } },
+            type: true,
+            description: true,
+            amount: true,
+            inspection: {
+              select: {
+                id: true,
+                notes: true,
+                items: {
+                  orderBy: { createdAt: "asc" },
+                  select: {
+                    id: true,
+                    catalogId: true,
+                    type: true,
+                    description: true,
+                    quantity: true,
+                    unitPrice: true,
+                    imageUrl: true,
                   },
                 },
-              },
-            },
-          },
-          payments: { select: { id: true, amount: true, status: true } },
-          paymentRefunds: { select: { amount: true, paymentId: true } },
-          orders: {
-            where: { status: { not: "CANCELLED" } },
-            select: {
-              items: {
-                select: {
-                  unitPrice: true,
-                  quantity: true,
-                  isExtra: true,
+                bookingRoom: {
+                  select: { room: { select: { number: true } } },
                 },
               },
             },
           },
         },
-      });
-      if (!summarySource) throw new Error("NOT_FOUND");
-
-      const financialSummary = calculateBookingFinancialSummary({
-        charges: summarySource.charges,
-        orders: summarySource.orders,
-        payments: summarySource.payments,
-        paymentRefunds: summarySource.paymentRefunds,
-      });
-
-      return {
-        updatedRooms,
-        updatedRafts,
-        updatedOrderItems,
-        chargeCount: chargeCreates.length,
-        charges: summarySource.charges.map((item) => ({
-          id: item.id,
-          type: item.type,
-          title: item.description,
-          price: Number(item.amount),
-          inspectionId: item.inspection?.id ?? null,
-          inspectionNotes: item.inspection?.notes ?? null,
-          inspectionRoom: item.inspection?.bookingRoom.room.number ?? null,
-          inspectionItems:
-            item.inspection?.items.map((line) => ({
-              id: line.id,
-              catalogId: line.catalogId,
-              type: line.type,
-              description: line.description,
-              quantity: line.quantity,
-              unitPrice: Number(line.unitPrice),
-              imageUrl: line.imageUrl,
-            })) ?? null,
-        })),
-        totals: {
-          charges: financialSummary.chargeTotal,
-          orders: financialSummary.extraOrderTotal,
-          paid: financialSummary.netPaidTotal,
-          pending: financialSummary.pendingTotal,
-          grand: financialSummary.grandTotal,
-          outstanding: financialSummary.outstandingTotal,
+        payments: { select: { id: true, amount: true, status: true } },
+        paymentRefunds: { select: { amount: true, paymentId: true } },
+        orders: {
+          where: { status: { not: "CANCELLED" } },
+          select: {
+            items: {
+              select: {
+                unitPrice: true,
+                quantity: true,
+                isExtra: true,
+              },
+            },
+          },
         },
-      };
+      },
     });
+    if (!summarySource) throw new Error("NOT_FOUND");
 
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "BOOKING_PRICING_FLAGS_UPDATED",
-      entityType: "BOOKING",
-      entityId: bookingId,
-      metadata: {
-        roomCount: result.updatedRooms.length,
-        raftCount: result.updatedRafts.length,
-        orderItemCount: result.updatedOrderItems.length,
-        chargeCount: result.chargeCount,
-      },
+    const financialSummary = calculateBookingFinancialSummary({
+      charges: summarySource.charges,
+      orders: summarySource.orders,
+      payments: summarySource.payments,
+      paymentRefunds: summarySource.paymentRefunds,
     });
 
     return NextResponse.json({
       success: true,
-      rooms: result.updatedRooms,
-      rafts: result.updatedRafts,
-      orderItems: result.updatedOrderItems,
-      charges: result.charges,
-      totals: result.totals,
+      rooms: data.rooms,
+      rafts: data.rafts,
+      orderItems: data.orderItems,
+      charges: summarySource.charges.map((item) => ({
+        id: item.id,
+        type: item.type,
+        title: item.description,
+        price: Number(item.amount),
+        inspectionId: item.inspection?.id ?? null,
+        inspectionNotes: item.inspection?.notes ?? null,
+        inspectionRoom: item.inspection?.bookingRoom.room.number ?? null,
+        inspectionItems:
+          item.inspection?.items.map((line) => ({
+            id: line.id,
+            catalogId: line.catalogId,
+            type: line.type,
+            description: line.description,
+            quantity: line.quantity,
+            unitPrice: Number(line.unitPrice),
+            imageUrl: line.imageUrl,
+          })) ?? null,
+      })),
+      totals: {
+        charges: financialSummary.chargeTotal,
+        orders: financialSummary.extraOrderTotal,
+        paid: financialSummary.netPaidTotal,
+        pending: financialSummary.pendingTotal,
+        manualRefundable: calculateManualRefundable(summarySource.payments, summarySource.paymentRefunds),
+        grand: financialSummary.grandTotal,
+        outstanding: financialSummary.outstandingTotal,
+      },
     });
   } catch (error) {
     if (error instanceof Error) {
@@ -348,6 +195,12 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
           "BOOKING_CLOSED",
         );
       }
+      if (error.message === "PAYMENT_RESERVED") {
+        return apiErrorResponse("ยอดใหม่ต่ำกว่ายอดที่จองไว้จาก QR กรุณาตรวจสอบรายการชำระเงินก่อนแก้ราคา", 409, "PAYMENT_RESERVED");
+      }
+      if (error.message === "INVALID_INPUT") {
+        return apiErrorResponse("ข้อมูลการคิดเงินไม่ถูกต้อง", 400, "INVALID_INPUT");
+      }
       if (error.message === "ORDER_LOCKED") {
         return apiErrorResponse(
           "มีออเดอร์ที่ครัวรับแล้ว แก้ไขการคิดเงินไม่ได้",
@@ -358,10 +211,10 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       if (error.message === "ORDER_ITEM_NOT_FOUND") {
         return apiErrorResponse("ไม่พบรายการอาหารในการจองนี้", 404, "NOT_FOUND");
       }
-      if (error.message.startsWith("ROOM_NOT_IN_BOOKING:")) {
+      if (error.message === "ROOM_NOT_IN_BOOKING") {
         return apiErrorResponse("มีห้องที่ไม่อยู่ในการจองนี้", 400, "INVALID_ROOM");
       }
-      if (error.message.startsWith("RAFT_NOT_IN_BOOKING:")) {
+      if (error.message === "RAFT_NOT_IN_BOOKING") {
         return apiErrorResponse("มีแพที่ไม่อยู่ในการจองนี้", 400, "INVALID_RAFT");
       }
     }

@@ -18,7 +18,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { PermissionGate } from "@/components/auth/PermissionGate";
 import { useEmployeePermissions } from "@/components/auth/EmployeePermissionsProvider";
@@ -118,6 +118,7 @@ export default function BookingDetailPage() {
   const [error, setError] = useState("");
   const [updating, setUpdating] = useState(false);
   const [pricingBusy, setPricingBusy] = useState(false);
+  const pricingBusyRef = useRef(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [openManageResources, setOpenManageResources] = useState(false);
   const [openManageFood, setOpenManageFood] = useState(false);
@@ -269,7 +270,8 @@ export default function BookingDetailPage() {
     rafts?: Array<{ id: string; isExtra: boolean }>;
     orderItems?: Array<{ id: string; isExtra: boolean }>;
   }) => {
-    if (!data) return;
+    if (!data || pricingBusyRef.current) return;
+    pricingBusyRef.current = true;
     const previous = data;
     setPricingBusy(true);
     setError("");
@@ -357,10 +359,13 @@ export default function BookingDetailPage() {
       }
     } catch (reason) {
       setData(previous);
+      // A failed response can follow a committed RPC; reconcile from server.
+      await load();
       setError(
         reason instanceof Error ? reason.message : "อัปเดตการคิดเงินไม่สำเร็จ",
       );
     } finally {
+      pricingBusyRef.current = false;
       setPricingBusy(false);
     }
   };

@@ -1,7 +1,7 @@
 "use client";
 
 import { Receipt, Save } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import BookingExtraChargesPanel, {
   type BookingExtraChargeDraft,
@@ -23,14 +23,18 @@ export default function AddBookingChargesDialog({
   const [items, setItems] = useState<BookingExtraChargeDraft[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const savingRef = useRef(false);
+  const attemptRef = useRef<{ body: string; id: string } | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setItems([]);
     setError("");
+    attemptRef.current = null;
   }, [open]);
 
   const submit = async () => {
+    if (savingRef.current) return;
     const charges = items
       .filter((item) => extraChargeLineTotal(item) > 0)
       .map((item) => ({
@@ -44,13 +48,16 @@ export default function AddBookingChargesDialog({
       return;
     }
 
+    const body = JSON.stringify(charges);
+    if (attemptRef.current?.body !== body) attemptRef.current = { body, id: crypto.randomUUID() };
+    savingRef.current = true;
     setSaving(true);
     setError("");
     try {
       const response = await fetch(`/api/bookings/${bookingId}/charges`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ charges }),
+        body: JSON.stringify({ charges, requestId: attemptRef.current.id }),
       });
       const data = (await response.json()) as { message?: string };
       if (!response.ok) throw new Error(data.message);
@@ -62,6 +69,7 @@ export default function AddBookingChargesDialog({
         reason instanceof Error ? reason.message : "เพิ่มค่าใช้จ่ายไม่สำเร็จ",
       );
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -69,13 +77,14 @@ export default function AddBookingChargesDialog({
   return (
     <Modal
       open={open}
-      onClose={() => setOpen(false)}
+      onClose={() => { if (!savingRef.current) setOpen(false); }}
       title="เพิ่มค่าใช้จ่าย"
       size="lg"
       footer={
         <div className="flex flex-col gap-2 sm:flex-row">
           <button
             type="button"
+            disabled={saving}
             onClick={() => setOpen(false)}
             className="inline-flex flex-1 items-center justify-center rounded-xl border border-border px-4 py-2.5 text-sm font-medium text-foreground hover:bg-surface-muted"
           >

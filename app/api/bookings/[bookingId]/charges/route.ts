@@ -2,13 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 
 import {
   apiErrorResponse,
+  isRecord,
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { createClient } from "@/lib/supabase/server";
 import { parseBookingExtraCharges } from "@/lib/bookings/extra-charges";
-import { prisma } from "@/lib/prisma";
 
 type RouteContext = {
   params: Promise<{ bookingId: string }>;
@@ -17,7 +17,11 @@ type RouteContext = {
 export async function POST(request: NextRequest, context: RouteContext) {
   try {
     const { bookingId } = await context.params;
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("booking.write");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized" || authorization.currentUser.employee?.mustResetPassword) {
+      return apiErrorResponse("ไม่มีสิทธิ์เพิ่มค่าใช้จ่าย", 403, "FORBIDDEN");
+    }
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -38,47 +42,35 @@ export async function POST(request: NextRequest, context: RouteContext) {
       ]);
     }
 
-    const booking = await prisma.booking.findUnique({
-      where: { id: bookingId },
-      select: { id: true, status: true, closedAt: true },
-    });
-    if (!booking) {
-      return apiErrorResponse("ไม่พบรายการจอง", 404, "NOT_FOUND");
+    const requestId = parsed.body.requestId;
+    if (requestId !== undefined && (typeof requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId))) {
+      return apiErrorResponse("ข้อมูลคำขอไม่ถูกต้อง", 400, "INVALID_INPUT");
     }
-    if (booking.status === "CANCELLED" || booking.closedAt) {
-      return apiErrorResponse("รายการจองนี้ปิดแล้ว", 400, "BOOKING_CLOSED");
+    if (validated.charges.length > 200 || validated.charges.some((charge) =>
+      charge.description.length > 1000 || charge.amount > 99999999.99 ||
+      Math.abs(charge.amount * 100 - Math.round(charge.amount * 100)) > 0.00001)) {
+      return apiErrorResponse("ค่าใช้จ่ายต้องมีจำนวนเงินไม่เกินสองทศนิยมและรายละเอียดที่ถูกต้อง", 400, "INVALID_INPUT");
     }
-
-    const created = await prisma.charge.createMany({
-      data: validated.charges.map((charge) => ({
-        bookingId,
-        type: charge.type,
-        description: charge.description,
-        amount: charge.amount,
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_add_booking_charges", {
+      p_booking_id: bookingId,
+      p_charges: validated.charges.map((charge) => ({
+        ...charge, amount: Math.round(charge.amount * 100) / 100,
       })),
+      p_request_id: requestId ?? null,
     });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "BOOKING_CHARGES_ADDED",
-      entityType: "BOOKING",
-      entityId: bookingId,
-      metadata: {
-        chargeCount: created.count,
-        total: validated.charges.reduce((sum, item) => sum + item.amount, 0),
-      },
-    });
-
-    return NextResponse.json(
-      {
-        success: true,
-        created: created.count,
-      },
-      { status: 201 },
-    );
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์เพิ่มค่าใช้จ่าย", 403, "FORBIDDEN");
+    if (error?.code === "P0002") return apiErrorResponse("ไม่พบรายการจอง", 404, "NOT_FOUND");
+    if (error?.code === "22023" || error?.code === "22P02" || error?.code === "22003") {
+      if (error.message === "BOOKING_CLOSED") return apiErrorResponse("รายการจองนี้ปิดแล้ว", 400, "BOOKING_CLOSED");
+      if (error.message === "REQUEST_CONFLICT") return apiErrorResponse("คำขอนี้ถูกใช้แล้ว กรุณาตรวจสอบค่าใช้จ่ายเดิมก่อนลองใหม่", 409, "REQUEST_CONFLICT");
+      return apiErrorResponse("ข้อมูลค่าใช้จ่ายไม่ถูกต้อง", 400, "INVALID_INPUT");
+    }
+    if (error || !isRecord(data) || data.success !== true || data.created !== validated.charges.length) {
+      console.error("Booking charge RPC failed", error?.code);
+      return apiErrorResponse("ไม่สามารถยืนยันผล กรุณาตรวจสอบรายการก่อนลองใหม่", 500, "INTERNAL_ERROR");
+    }
+    return NextResponse.json({ success: true, created: data.created }, { status: 201 });
   } catch (error) {
     console.error("POST /api/bookings/[bookingId]/charges failed", error);
     return NextResponse.json(
