@@ -143,6 +143,17 @@ export async function POST(request: NextRequest, context: RouteContext) {
       console.error("PromptPay creation RPC failed", error?.code);
       return apiErrorResponse("ไม่สามารถยืนยันผล กรุณาตรวจสอบรายการก่อนลองใหม่", 500, "INTERNAL_ERROR");
     }
+    const paymentIds = data.map((result: unknown) =>
+      isRecord(result) && isRecord(result.payment) && typeof result.payment.id === "string" && UUID.test(result.payment.id)
+        ? result.payment.id : null);
+    if (paymentIds.some((id) => id === null)) throw new Error("RESULT_MISMATCH");
+    // Recheck the full reservation before rendering even an idempotent replay.
+    const { data: eligible, error: eligibilityError } = await supabase.rpc("resident_check_promptpay_qr", {
+      p_booking_id: bookingId, p_payment_ids: paymentIds,
+    });
+    if (eligibilityError?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์เปิด QR", 403, "FORBIDDEN");
+    if (eligibilityError?.code === "22023" || eligibilityError?.code === "P0002") throw new Error(eligibilityError.message);
+    if (eligibilityError || eligible !== true) throw new Error("RESULT_MISMATCH");
     // Read the current account only on the server. The RPC never exposes the raw identifier.
     const accounts = await prisma.promptPayAccount.findMany({
       where: { id: { in: lines.map((line) => line.accountId) }, isActive: true },
@@ -179,6 +190,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
       ALREADY_PAID: ["ชำระครบแล้ว", 409],
       OVERPAY: ["ยอดเกินยอดคงเหลือ", 409],
       PAYMENT_RESERVED: ["มียอด QR ที่รอชำระหรือรอตรวจสอบ กรุณาตรวจสอบรายการเดิมก่อนสร้างใหม่", 409],
+      INVALID_STATUS_TRANSITION: ["QR นี้ไม่ได้อยู่ในสถานะรอชำระ กรุณาตรวจสอบรายการเดิม", 409],
       INVALID_FULL_AMOUNT: ["ยอดชำระเต็มจำนวนต้องตรงกับยอดคงเหลือ", 400],
       INVALID_AMOUNT: ["จำนวนเงินหรือหมายเหตุไม่ถูกต้อง", 400],
       INVALID_INPUT: ["ข้อมูลการรับชำระไม่ถูกต้อง", 400],

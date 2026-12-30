@@ -327,13 +327,29 @@ export async function getPromptPaySlip(ids: Ids) {
 
 export async function getPromptPayQr(ids: Ids) {
   try {
+    const user = await getCurrentUser();
+    if (!user) return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    const employee = user.employee;
+    if (!employee?.isActive || employee.mustResetPassword || !employee.role?.isActive ||
+      !employee.role.permissions.some((permission) =>
+        ["payment.view", "payment.create", "payment.receipt.print", "payment.read"].includes(permission))) {
+      return apiErrorResponse("ไม่มีสิทธิ์เปิด QR", 403, "FORBIDDEN");
+    }
+    if (!UUID.test(ids.bookingId) || !UUID.test(ids.paymentId)) {
+      return apiErrorResponse("ข้อมูลรายการไม่ถูกต้อง", 400, "INVALID_INPUT");
+    }
+    const supabase = await createClient();
+    const { data: eligible, error } = await supabase.rpc("resident_check_promptpay_qr", {
+      p_booking_id: ids.bookingId, p_payment_ids: [ids.paymentId],
+    });
+    if (error) return reviewRpcError(error);
+    if (eligible !== true) return apiErrorResponse("ไม่สามารถตรวจสอบยอด QR", 500, "INTERNAL_ERROR");
     const payment = await loadOwnedPayment(ids);
     if (!payment?.promptpayAccount) {
       return apiErrorResponse("ไม่พบข้อมูล QR", 404, "NOT_FOUND");
     }
     if (
-      payment.status !== PaymentStatus.AWAITING_PAYMENT &&
-      payment.status !== PaymentStatus.PENDING_VERIFICATION
+      payment.status !== PaymentStatus.AWAITING_PAYMENT || payment.method !== "PROMPTPAY_QR"
     ) {
       return apiErrorResponse("สถานะนี้ไม่มี QR ที่ใช้งาน", 409, "INVALID_STATUS");
     }

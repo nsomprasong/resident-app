@@ -46,6 +46,7 @@ try {
   await db.exec("CREATE SCHEMA storage; CREATE TABLE storage.buckets(id text PRIMARY KEY,public boolean NOT NULL); CREATE TABLE storage.objects(bucket_id text,name text,metadata jsonb,PRIMARY KEY(bucket_id,name)); GRANT USAGE ON SCHEMA storage TO service_role; GRANT SELECT ON storage.buckets,storage.objects TO service_role;");
   await db.exec(readFileSync(new URL("promptpay-submit-boundary.sql", import.meta.url), "utf8"));
   await db.exec(readFileSync(new URL("promptpay-review-refund-boundary.sql", import.meta.url), "utf8"));
+  await db.exec(readFileSync(new URL("promptpay-reservation-boundary.sql", import.meta.url), "utf8"));
   assert.equal((await db.query("SELECT has_schema_privilege('resident_zone_executor','auth','USAGE') AS allowed")).rows[0].allowed, false);
   proof("executor remains unable to access auth schema");
   await db.query("INSERT INTO public.roles(id,code,display_name,is_active,updated_at) VALUES ($1,'MANAGER_TEST','Manager test',true,now()),($2,'VIEWER_TEST','Viewer test',true,now()),($3,'INACTIVE_TEST','Inactive test',false,now())", [ids.manager, ids.viewer, ids.inactiveRole]);
@@ -531,6 +532,8 @@ try {
   await db.query("INSERT INTO public.payments(id,booking_id,amount,method,status,updated_at) VALUES($1,$2,200,'PROMPTPAY_QR','REFUNDED',now())",[fullQr_collect,invoice.booking]);
   await db.query("INSERT INTO public.payment_refunds(id,payment_id,booking_id,amount) VALUES(gen_random_uuid(),$1,$2,200)",[fullQr_collect,invoice.booking]);
   await deny("exact net-paid/refund outstanding prevents overpayment","authenticated",claims(auth.manager),collectRpc,paymentArgs(invoice.booking,575.01),"22023");
+  await deny("awaiting QR still reserves 100 after previous submitted slip cancellation","authenticated",claims(auth.manager),collectRpc,paymentArgs(invoice.booking,475.01),"22023");
+  await db.query("UPDATE public.payments SET status='CANCELLED' WHERE id=$1",[awaiting]);
   const fullPayment=await callPay(paymentArgs(invoice.booking,575));
   assert.equal(fullPayment.amount,575);
   await deny("settled invoice rejects another payment","authenticated",claims(auth.manager),collectRpc,paymentArgs(invoice.booking,0.01),"22023");
@@ -585,6 +588,7 @@ try {
   await deny("failed receipt audit rolls back payment","authenticated",claims(auth.manager),collectRpc,paymentArgs(failPayment.booking,100),"23514");
   assert.equal((await db.query("SELECT count(*)::int AS n FROM public.payments WHERE booking_id=$1",[failPayment.booking])).rows[0].n,0);
   proof("no payment remains after audit failure");
+  await db.exec("ALTER TABLE public.audit_logs DROP CONSTRAINT test_collect_audit_failure");
   const failClose=await bookingFixture("CHECKED_OUT","FIXTURE-FINANCE-CLOSE-FAIL");
   await db.query("INSERT INTO public.room_inspections(id,booking_room_id,status,updated_at) VALUES(gen_random_uuid(),$1,'COMPLETED',now())",[failClose.link]);
   await db.query("INSERT INTO public.orders(id,number,booking_id,status,updated_at) VALUES(gen_random_uuid(),'FINANCE-FAILED-CLOSE',$1,'PENDING',now())",[failClose.booking]);
@@ -753,6 +757,7 @@ try {
   assert.equal((await db.query("SELECT status FROM public.payments WHERE id=$1",[lastQr.requestId])).rows[0].status,"AWAITING_PAYMENT");
   assert.equal((await db.query("SELECT count(*)::int AS n FROM public.payment_status_history WHERE payment_id=$1 AND to_status='CANCELLED'",[lastQr.requestId])).rows[0].n,0);
   proof("failed cancellation leaves reservation and history intact");
+  await db.exec("ALTER TABLE public.audit_logs DROP CONSTRAINT test_qr_cancel_audit_failure");
 
   // Two-stage private slip submission. Synthetic Storage metadata only.
   const preSlip="SELECT public.resident_prepare_promptpay_submission($1,$2,$3) AS result";
@@ -925,5 +930,39 @@ try {
   await deny("cancelled booking cannot verify","authenticated",claims(auth.manager),reviewSql,revArgs(reviewTestCancelledQr,"verify",null,randomUUID(),cancelInvoice.booking),"22023");
   assert.equal((await callReview(revArgs(reviewTestClosedQr,"reject","Cleanup",randomUUID(),checkout.booking))).status,"REJECTED");
   proof("closed job may reject unreceived evidence without financial change");
+  // Current QR eligibility is read-only; cancellation releases the manual reservation.
+  const qrEligibilitySql="SELECT public.resident_check_promptpay_qr($1,$2::uuid[]) AS result";
+  const qrCoordBooking=await bookingFixture("PENDING","FIXTURE-QR-COORD");
+  await db.query("INSERT INTO public.charges(id,booking_id,type,amount,description) VALUES(gen_random_uuid(),$1,'ROOM',100,'Coordinated QR')",[qrCoordBooking.booking]);
+  const coordBatch=[qrLine(qrAccountA,30),qrLine(qrAccountB,40)];
+  await callQr(coordBatch,qrCoordBooking.booking);
+  const coordIds=coordBatch.map(item=>item.requestId);
+  const coordArgs=[qrCoordBooking.booking,coordIds];
+  const checkCoord=async(args=coordArgs,actor=auth.manager)=>(await asRole("authenticated",claims(actor),()=>db.query(qrEligibilitySql,args))).rows[0].result;
+  await deny("anonymous QR eligibility denied","anon",{},qrEligibilitySql,coordArgs);
+  await deny("non-reader QR eligibility denied","authenticated",claims(auth.viewer),qrEligibilitySql,coordArgs);
+  await deny("stale QR eligibility denied","authenticated",claims(auth.manager,4),qrEligibilitySql,coordArgs);
+  await deny("QR reprint executor cannot change payments","resident_promptpay_reprint_executor",claims(auth.manager),"UPDATE public.payments SET status='CANCELLED'",[]);
+  await deny("QR reprint executor cannot read account identifiers","resident_promptpay_reprint_executor",claims(auth.manager),"SELECT identifier FROM public.promptpay_accounts",[]);
+  await deny("QR reprint executor cannot create refunds","resident_promptpay_reprint_executor",claims(auth.manager),"INSERT INTO public.payment_refunds(id,payment_id,booking_id,amount) VALUES(gen_random_uuid(),$1,$2,1)",[coordIds[0],qrCoordBooking.booking]);
+  assert.equal(await checkCoord(),true);proof("eligible split QR batch with no extra rows");
+  await deny("duplicate QR IDs denied","authenticated",claims(auth.manager),qrEligibilitySql,[qrCoordBooking.booking,[coordIds[0],coordIds[0]]],"22023");
+  await deny("wrong booking QR eligibility denied","authenticated",claims(auth.manager),qrEligibilitySql,[qrInvoice.booking,coordIds],"P0002");
+  await deny("awaiting QR reservation blocks manual overcollection","authenticated",claims(auth.manager),collectRpc,paymentArgs(qrCoordBooking.booking,30.01),"22023");
+  assert.equal((await callPay(paymentArgs(qrCoordBooking.booking,30))).amount,30);
+  assert.equal(await checkCoord(),true);proof("manual receipt allowed only within unreserved 30 and QR remains eligible");
+  await db.query("UPDATE public.charges SET amount=99 WHERE booking_id=$1",[qrCoordBooking.booking]);
+  await deny("price reduction blocks old QR rendering/replay","authenticated",claims(auth.manager),qrEligibilitySql,coordArgs,"22023");
+  await db.query("UPDATE public.charges SET amount=100 WHERE booking_id=$1",[qrCoordBooking.booking]);
+  await db.query("UPDATE public.payments SET status='PENDING_VERIFICATION',submitted_at=now() WHERE id=$1",[coordIds[0]]);
+  await deny("submitted QR cannot reprint","authenticated",claims(auth.manager),qrEligibilitySql,[qrCoordBooking.booking,[coordIds[0]]],"22023");
+  assert.equal(await checkCoord([qrCoordBooking.booking,[coordIds[1]]]),true);proof("remaining awaiting QR eligible with other submitted slip reserved");
+  await callCancel(cancelArgs(coordIds[1],"Fixture unused QR",qrCoordBooking.booking));
+  await deny("cancelled QR cannot reprint","authenticated",claims(auth.manager),qrEligibilitySql,[qrCoordBooking.booking,[coordIds[1]]],"22023");
+  assert.equal((await callPay(paymentArgs(qrCoordBooking.booking,40))).amount,40);
+  await deny("submitted slip continues reserving after other QR cancellation","authenticated",claims(auth.manager),collectRpc,paymentArgs(qrCoordBooking.booking,0.01),"22023");
+  proof("manual collection released exactly the cancelled QR amount");
+  await deny("closed booking cannot reprint","authenticated",claims(auth.manager),qrEligibilitySql,[checkout.booking,[coordIds[0]]],"22023");
+  await deny("cancelled booking cannot reprint","authenticated",claims(auth.manager),qrEligibilitySql,[cancelInvoice.booking,[coordIds[0]]],"22023");
   console.log(`${passed} checks passed against isolated PostgreSQL-compatible database`);
 } finally { await db.close(); }

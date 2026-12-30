@@ -525,9 +525,7 @@ export function BookingPromptPaySection({
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {["AWAITING_PAYMENT", "PENDING_VERIFICATION"].includes(
-                    payment.status,
-                  ) ? (
+                  {payment.status === "AWAITING_PAYMENT" ? (
                     <button
                       type="button"
                       className="rounded-lg border border-border px-2 py-1 text-xs"

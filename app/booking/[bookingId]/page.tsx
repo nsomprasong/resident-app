@@ -103,7 +103,7 @@ interface Detail {
   charges: Item[];
   orders: ManagedFoodItem[];
   payments: Item[];
-  totals: { grand: number; paid: number; outstanding: number; manualRefundable?: number };
+  totals: { grand: number; paid: number; outstanding: number; pending?: number; manualRefundable?: number };
   allowedStatuses: string[];
   housekeepingReady: boolean;
 }
@@ -967,6 +967,12 @@ export default function BookingDetailPage() {
                     </span>
                   </div>
                 </div>
+                {data.status !== "CANCELLED" && (data.totals.pending ?? 0) > 0 && (
+                  <p className="text-sm text-muted-foreground">
+                    ยอดที่จองไว้สำหรับ QR ฿{(data.totals.pending ?? 0).toLocaleString()} —
+                    ตรวจสอบ QR เดิมก่อนรับเงินซ้ำ
+                  </p>
+                )}
                 {data.status === "CANCELLED"
                   ? (data.totals.manualRefundable ?? 0) > 0 && (
                       <PayButton
@@ -975,9 +981,9 @@ export default function BookingDetailPage() {
                         onConfirm={confirmRefund}
                       />
                     )
-                  : data.totals.outstanding > 0 && (
+                  : data.totals.outstanding > (data.totals.pending ?? 0) && (
                       <PayButton
-                        amount={data.totals.outstanding}
+                        amount={Math.max(0, Math.round((data.totals.outstanding - (data.totals.pending ?? 0)) * 100) / 100)}
                         onConfirm={confirmPayment}
                       />
                     )}
