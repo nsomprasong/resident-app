@@ -1,13 +1,8 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 
 export const PAYMENT_SLIPS_BUCKET = "payment-slips";
-export const PAYMENT_SLIP_MAX_BYTES = 8 * 1024 * 1024;
-export const PAYMENT_SLIP_ALLOWED_TYPES = [
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "application/pdf",
-] as const;
+import { PAYMENT_SLIP_ALLOWED_TYPES, PAYMENT_SLIP_MAX_BYTES } from "@/lib/payments/slip-validation";
+export { PAYMENT_SLIP_ALLOWED_TYPES, PAYMENT_SLIP_MAX_BYTES } from "@/lib/payments/slip-validation";
 
 export async function ensurePrivatePaymentSlipsBucket() {
   const admin = createAdminClient();
@@ -15,8 +10,9 @@ export async function ensurePrivatePaymentSlipsBucket() {
   if (listError) {
     throw new Error(listError.message);
   }
-  const exists = buckets?.some((bucket) => bucket.name === PAYMENT_SLIPS_BUCKET);
-  if (!exists) {
+  const existing = buckets?.find((bucket) => bucket.name === PAYMENT_SLIPS_BUCKET);
+  if (existing?.public) throw new Error("Payment slip bucket must be private");
+  if (!existing) {
     const { error: createError } = await admin.storage.createBucket(
       PAYMENT_SLIPS_BUCKET,
       {
@@ -48,6 +44,12 @@ export async function uploadPaymentSlipObject(input: {
     throw new Error(error.message);
   }
   return admin;
+}
+
+export async function removeNewPaymentSlipObject(objectPath: string) {
+  const admin = await ensurePrivatePaymentSlipsBucket();
+  const { error } = await admin.storage.from(PAYMENT_SLIPS_BUCKET).remove([objectPath]);
+  if (error) throw new Error("Payment slip cleanup failed");
 }
 
 export async function createPaymentSlipSignedUrl(

@@ -68,3 +68,16 @@ test("synthetic QR renders a PNG for an exact two-decimal amount", async () => {
   assert.ok(dataUrl.startsWith("data:image/png;base64,"));
   assert.equal(Buffer.from(dataUrl.split(",")[1]!, "base64").subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
 });
+
+test("payment slip signatures match the declared format and size", async () => {
+  const { matchesPaymentSlipSignature, PAYMENT_SLIP_MAX_BYTES } = await import("../../lib/payments/slip-validation");
+  assert.equal(matchesPaymentSlipSignature(Uint8Array.from([0xff,0xd8,0xff,0xe0]), "image/jpeg"), true);
+  assert.equal(matchesPaymentSlipSignature(Uint8Array.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]), "image/png"), true);
+  assert.equal(matchesPaymentSlipSignature(Uint8Array.from([0x89,0x50,0x4e,0x47,0,0,0,0]), "image/png"), false);
+  assert.equal(matchesPaymentSlipSignature(new TextEncoder().encode("%PDF-1.7"), "application/pdf"), true);
+  assert.equal(matchesPaymentSlipSignature(new TextEncoder().encode("%PDF-1.7"), "image/png"), false);
+  assert.equal(matchesPaymentSlipSignature(new TextEncoder().encode("RIFF0000WEBP"), "image/webp"), true);
+  assert.equal(matchesPaymentSlipSignature(new Uint8Array(0), "image/jpeg"), false);
+  assert.equal(matchesPaymentSlipSignature(new Uint8Array(PAYMENT_SLIP_MAX_BYTES + 1), "image/jpeg"), false);
+  assert.equal(matchesPaymentSlipSignature(new TextEncoder().encode("GIF89a"), "image/gif"), false);
+});

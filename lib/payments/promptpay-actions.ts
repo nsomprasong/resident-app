@@ -18,14 +18,16 @@ import {
 import {
   PAYMENT_SLIP_ALLOWED_TYPES,
   PAYMENT_SLIP_MAX_BYTES,
-  PAYMENT_SLIPS_BUCKET,
   uploadPaymentSlipObject,
+  removeNewPaymentSlipObject,
   createPaymentSlipSignedUrl,
 } from "@/lib/payments/slip-storage";
 import { maskPromptPayIdentifier } from "@/lib/settings/promptpay-accounts";
 import { buildPromptPayQrDataUrl } from "@/lib/payments/promptpay-qr";
 import { prisma } from "@/lib/prisma";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { matchesPaymentSlipSignature } from "@/lib/payments/slip-validation";
 import { NextRequest, NextResponse } from "next/server";
 
 const paymentSelect = {
@@ -56,129 +58,117 @@ async function loadOwnedPayment(ids: Ids) {
   });
 }
 
-export async function submitPromptPayPayment(
-  request: NextRequest,
-  ids: Ids,
-) {
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function submissionError(error: { code?: string; message?: string }) {
+  if (error.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์ส่งตรวจสอบ", 403, "FORBIDDEN");
+  if (error.code === "P0002") return apiErrorResponse("ไม่พบรายการชำระเงิน", 404, "NOT_FOUND");
+  const mapped: Record<string, [string, number]> = {
+    INVALID_STATUS_TRANSITION: ["สถานะไม่อนุญาตให้ส่งตรวจสอบ", 409],
+    ALREADY_SUBMITTED: ["ส่งตรวจสอบแล้ว กรุณาโหลดรายการล่าสุด", 409],
+    CANCELLED: ["การจองถูกยกเลิกแล้ว กรุณาตรวจสอบการโอนกับเจ้าหน้าที่", 409],
+    BOOKING_CLOSED: ["รายการจองปิดงานแล้ว กรุณาตรวจสอบการโอนกับเจ้าหน้าที่", 409],
+    PAYMENT_RESERVED: ["ยอดคงเหลือไม่เพียงพอ หากโอนเงินแล้วกรุณาตรวจสอบกับเจ้าหน้าที่ก่อนดำเนินการต่อ", 409],
+    INVALID_INPUT: ["ข้อมูลไม่ถูกต้อง", 400],
+    INVALID_SLIP: ["ข้อมูลไฟล์สลิปไม่ถูกต้อง", 400],
+    SLIP_NOT_FOUND: ["ไม่สามารถตรวจสอบไฟล์ที่อัปโหลดได้ กรุณาลองใหม่", 409],
+  };
+  const item = error.code === "22023" ? mapped[error.message ?? ""] : undefined;
+  if (item) return apiErrorResponse(item[0], item[1], error.message ?? "INVALID_INPUT");
+  return apiErrorResponse("ไม่สามารถยืนยันผล กรุณาตรวจสอบรายการก่อนลองใหม่", 500, "INTERNAL_ERROR");
+}
+
+export async function submitPromptPayPayment(request: NextRequest, ids: Ids) {
   try {
     const currentUser = await getCurrentUser();
+    if (!currentUser) return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    const employee = currentUser.employee;
+    if (!employee?.isActive || employee.mustResetPassword || !employee.role?.isActive ||
+      !employee.role.permissions.some((permission) => permission === "payment.submit" || permission === "payment.collect")) {
+      return apiErrorResponse("ไม่มีสิทธิ์ส่งตรวจสอบ", 403, "FORBIDDEN");
+    }
+    if (!UUID.test(ids.bookingId) || !UUID.test(ids.paymentId)) {
+      return apiErrorResponse("ข้อมูลรายการไม่ถูกต้อง", 400, "INVALID_INPUT");
+    }
+    const contentLength = Number(request.headers.get("content-length") ?? 0);
+    if (contentLength > PAYMENT_SLIP_MAX_BYTES + 64 * 1024) {
+      return apiErrorResponse("ขนาดไฟล์ไม่ถูกต้อง", 400, "INVALID_FILE_SIZE");
+    }
     let form: FormData;
     try {
       form = await request.formData();
     } catch {
-      form = new FormData();
+      return apiErrorResponse("ข้อมูลแบบฟอร์มไม่ถูกต้อง", 400, "INVALID_INPUT");
     }
-    const fileValue = form.get("file");
-    const noteRaw = form.get("note");
-    const note = typeof noteRaw === "string" ? noteRaw.trim() : "";
-    const file =
-      fileValue instanceof File && fileValue.size > 0 ? fileValue : null;
-
-    let objectPath: string | null = null;
-    let slipMeta:
-      | {
-          slipStorageBucket: string;
-          slipStoragePath: string;
-          slipFileName: string;
-          slipContentType: string;
-          slipSizeBytes: number;
-        }
-      | undefined;
-
+    const notes = form.getAll("note");
+    const files = form.getAll("file");
+    if (notes.length > 1 || files.length > 1 || (notes.length && typeof notes[0] !== "string") ||
+      (files.length && !(files[0] instanceof File))) {
+      return apiErrorResponse("ข้อมูลแบบฟอร์มไม่ถูกต้อง", 400, "INVALID_INPUT");
+    }
+    const note = typeof notes[0] === "string" ? notes[0].trim() || null : null;
+    if (note && note.length > 1000) return apiErrorResponse("หมายเหตุยาวเกินไป", 400, "INVALID_INPUT");
+    const file = files[0] instanceof File ? files[0] : null;
+    let bytes: Uint8Array | null = null;
     if (file) {
-      if (
-        !PAYMENT_SLIP_ALLOWED_TYPES.includes(
-          file.type as (typeof PAYMENT_SLIP_ALLOWED_TYPES)[number],
-        )
-      ) {
+      if (!PAYMENT_SLIP_ALLOWED_TYPES.some((type) => type === file.type)) {
         return apiErrorResponse("ชนิดไฟล์ไม่รองรับ", 400, "INVALID_FILE_TYPE");
       }
-      if (file.size > PAYMENT_SLIP_MAX_BYTES) {
-        return apiErrorResponse("ขนาดไฟล์ไม่ถูกต้อง", 400, "INVALID_FILE_SIZE");
+      if (file.size <= 0 || file.size > PAYMENT_SLIP_MAX_BYTES || !file.name.trim() || file.name.length > 255) {
+        return apiErrorResponse("ขนาดหรือชื่อไฟล์ไม่ถูกต้อง", 400, "INVALID_FILE_SIZE");
       }
-
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      objectPath = `${ids.bookingId}/${ids.paymentId}/${Date.now()}-${file.name.replace(/[^\w.\-]+/g, "_")}`;
-      await uploadPaymentSlipObject({
-        objectPath,
-        bytes,
-        contentType: file.type,
-      });
-      slipMeta = {
-        slipStorageBucket: PAYMENT_SLIPS_BUCKET,
-        slipStoragePath: objectPath,
-        slipFileName: file.name,
-        slipContentType: file.type,
-        slipSizeBytes: file.size,
-      };
-    }
-
-    const payment = await prisma.$transaction(async (tx) => {
-      await acquireBookingFinancialLock(tx, ids.bookingId);
-      const existing = await tx.payment.findFirst({
-        where: { id: ids.paymentId, bookingId: ids.bookingId },
-      });
-      if (!existing) throw new Error("NOT_FOUND");
-      if (existing.status === PaymentStatus.PENDING_VERIFICATION) {
-        throw new Error("ALREADY_SUBMITTED");
-      }
-      assertPaymentTransition(
-        existing.status,
-        PaymentStatus.PENDING_VERIFICATION,
-      );
-
-      const updated = await tx.payment.update({
-        where: { id: existing.id },
-        data: {
-          status: PaymentStatus.PENDING_VERIFICATION,
-          submittedAt: new Date(),
-          note: note || existing.note,
-          ...slipMeta,
-        },
-        select: paymentSelect,
-      });
-
-      await recordPaymentStatusHistory(tx, {
-        paymentId: existing.id,
-        fromStatus: existing.status,
-        toStatus: PaymentStatus.PENDING_VERIFICATION,
-        note: note || null,
-        actorId: currentUser?.employee?.id,
-      });
-
-      return updated;
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "PROMPTPAY_PAYMENT_SUBMITTED",
-      entityType: "PAYMENT",
-      entityId: payment.id,
-      metadata: {
-        bookingId: ids.bookingId,
-        slipPath: objectPath,
-        hasSlip: Boolean(objectPath),
-      },
-    });
-
-    return NextResponse.json({ payment: serializePaymentListItem(payment) });
-  } catch (error) {
-    if (error instanceof Error) {
-      if (error.message === "NOT_FOUND") {
-        return apiErrorResponse("ไม่พบรายการชำระเงิน", 404, "NOT_FOUND");
-      }
-      if (error.message === "INVALID_STATUS_TRANSITION") {
-        return apiErrorResponse("สถานะไม่อนุญาตให้ส่งตรวจสอบ", 409, "INVALID_TRANSITION");
-      }
-      if (error.message === "ALREADY_SUBMITTED") {
-        return apiErrorResponse("ส่งตรวจสอบแล้ว", 409, "ALREADY_SUBMITTED");
+      bytes = new Uint8Array(await file.arrayBuffer());
+      if (!matchesPaymentSlipSignature(bytes, file.type)) {
+        return apiErrorResponse("เนื้อหาไฟล์ไม่ตรงกับชนิดไฟล์", 400, "INVALID_FILE_TYPE");
       }
     }
-    console.error("submitPromptPayPayment failed", error);
-    return apiErrorResponse("ส่งตรวจสอบไม่สำเร็จ", 500, "INTERNAL_ERROR");
+    const supabase = await createClient();
+    const { data: preflight, error: prepareError } = await supabase.rpc("resident_prepare_promptpay_submission", {
+      p_booking_id: ids.bookingId, p_payment_id: ids.paymentId, p_note: note,
+    });
+    if (prepareError) return submissionError(prepareError);
+    if (!isRecord(preflight) || preflight.actorAuthId !== currentUser.user.id || preflight.sessionEpoch !== employee.sessionEpoch) {
+      return apiErrorResponse("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่", 403, "FORBIDDEN");
+    }
+
+    // Generate an immutable object path only after authenticated preflight.
+    // No client-supplied path, actor, epoch or storage metadata is accepted.
+    let slip: { path: string; fileName: string; contentType: string; size: number } | null = null;
+    if (file && bytes) {
+      const path = `${ids.bookingId.toLowerCase()}/${ids.paymentId.toLowerCase()}/${crypto.randomUUID()}`;
+      await uploadPaymentSlipObject({ objectPath: path, bytes, contentType: file.type });
+      slip = { path, fileName: file.name, contentType: file.type, size: file.size };
+    }
+
+    // The server-only service client checks the actual private storage object
+    // in the invoker RPC, which then rechecks the live actor, booking and balance.
+    const admin = createAdminClient();
+    const { data, error } = await admin.rpc("resident_finalize_promptpay_submission", {
+      p_booking_id: ids.bookingId, p_payment_id: ids.paymentId,
+      p_actor_auth_id: preflight.actorAuthId, p_session_epoch: preflight.sessionEpoch,
+      p_note: note, p_slip: slip,
+    });
+    if (error) {
+      // A definitive SQL rejection is a rolled-back transaction. Delete only
+      // this request's new, successfully uploaded object; never remove evidence
+      // on timeout/unknown response or on ambiguous result.
+      if (slip && ["22023", "42501", "P0002", "23514"].includes(error.code)) {
+        try { await removeNewPaymentSlipObject(slip.path); }
+        catch { console.error("PromptPay new slip cleanup failed"); }
+      }
+      console.error("PromptPay submission RPC failed", error.code);
+      return submissionError(error);
+    }
+    if (!isRecord(data) || data.id !== ids.paymentId.toLowerCase() || data.status !== "PENDING_VERIFICATION" ||
+      data.method !== "PROMPTPAY_QR" || data.hasSlip !== Boolean(slip)) {
+      return apiErrorResponse("ไม่สามารถยืนยันผล กรุณาตรวจสอบรายการก่อนลองใหม่", 500, "INTERNAL_ERROR");
+    }
+    return NextResponse.json({ payment: data });
+  } catch {
+    // An upload may have succeeded before a network failure. Do not delete
+    // a potentially attached slip; inspect the current payment before retrying.
+    console.error("PromptPay submission failed");
+    return apiErrorResponse("ส่งตรวจสอบไม่สำเร็จ กรุณาตรวจสอบรายการก่อนลองใหม่", 500, "INTERNAL_ERROR");
   }
 }
 
@@ -526,8 +516,17 @@ export async function refundPromptPayPayment(request: NextRequest, ids: Ids) {
 
 export async function getPromptPaySlip(ids: Ids) {
   try {
+    const currentUser = await getCurrentUser();
+    if (!currentUser) return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    const employee = currentUser.employee;
+    if (!employee?.isActive || employee.mustResetPassword || !employee.role?.isActive ||
+      !employee.role.permissions.some((permission) => ["payment.view", "payment.verify", "payment.read", "payment.collect", "payment.create", "payment.submit"].includes(permission))) {
+      return apiErrorResponse("ไม่มีสิทธิ์เปิดสลิป", 403, "FORBIDDEN");
+    }
     const payment = await loadOwnedPayment(ids);
-    if (!payment?.slipStoragePath) {
+    if (!payment?.slipStoragePath || payment.method !== "PROMPTPAY_QR" ||
+      payment.slipStorageBucket !== "payment-slips" ||
+      !payment.slipStoragePath.startsWith(`${payment.bookingId}/${payment.id}/`)) {
       return apiErrorResponse("ไม่พบสลิป", 404, "NOT_FOUND");
     }
     const signedUrl = await createPaymentSlipSignedUrl(payment.slipStoragePath);

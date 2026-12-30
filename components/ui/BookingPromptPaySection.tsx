@@ -116,6 +116,7 @@ export function BookingPromptPaySection({
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const creatingRef = useRef(false);
+  const submittingRef = useRef(false);
   const createAttemptRef = useRef<{ key: string; ids: string[] } | null>(null);
   const availableToCreate = Math.max(0, Math.round(((summary?.outstandingTotal ?? outstanding) - (summary?.pendingTotal ?? 0)) * 100) / 100);
 
@@ -290,7 +291,8 @@ export function BookingPromptPaySection({
   };
 
   const submitForVerification = async () => {
-    if (!activePaymentId) return;
+    if (!activePaymentId || submittingRef.current) return;
+    submittingRef.current = true;
     setSaving(true);
     setError("");
     try {
@@ -300,26 +302,17 @@ export function BookingPromptPaySection({
         `/api/bookings/${bookingId}/promptpay-payments/${activePaymentId}/submit`,
         { method: "POST", body: form },
       );
-      const body = (await response.json()) as { message?: string };
-      if (!response.ok) throw new Error(body.message ?? "ส่งตรวจสอบไม่สำเร็จ");
+      const body = (await response.json()) as { message?: string; code?: string };
+      if (!response.ok && body.code !== "ALREADY_SUBMITTED") throw new Error(body.message ?? "ส่งตรวจสอบไม่สำเร็จ");
       setSlipFile(null);
-      setCreatedQrs((current) => {
-        const updated = current.map((item, index) =>
-          index === qrIndex
-            ? { ...item, status: "PENDING_VERIFICATION" }
-            : item,
-        );
-        const remaining = updated.filter(
-          (item) => item.status === "AWAITING_PAYMENT",
-        );
-        return remaining;
-      });
+      setCreatedQrs((current) => current.filter((item) => item.paymentId !== activePaymentId));
       setQrIndex(0);
       await load();
       onChanged();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "ส่งตรวจสอบไม่สำเร็จ");
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   };
