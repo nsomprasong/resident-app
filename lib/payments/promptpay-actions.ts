@@ -5,6 +5,7 @@ import {
 import {
   apiErrorResponse,
   readJsonObject,
+  isRecord,
 } from "@/lib/api/validation";
 import { recordAuditLog } from "@/lib/audit/audit-log";
 import { getCurrentUser } from "@/lib/auth/current-user";
@@ -24,6 +25,7 @@ import {
 import { maskPromptPayIdentifier } from "@/lib/settings/promptpay-accounts";
 import { buildPromptPayQrDataUrl } from "@/lib/payments/promptpay-qr";
 import { prisma } from "@/lib/prisma";
+import { createClient } from "@/lib/supabase/server";
 import { NextRequest, NextResponse } from "next/server";
 
 const paymentSelect = {
@@ -377,15 +379,44 @@ export async function unverifyPromptPayPayment(request: NextRequest, ids: Ids) {
 }
 
 export async function cancelPromptPayPayment(request: NextRequest, ids: Ids) {
-  const parsed = await readJsonObject(request);
-  const note =
-    parsed.ok && typeof parsed.body.note === "string"
-      ? parsed.body.note
-      : null;
-  return transitionPayment(ids, PaymentStatus.CANCELLED, {
-    auditAction: "PROMPTPAY_PAYMENT_CANCELLED",
-    note,
-  });
+  try {
+    const currentUser = await getCurrentUser();
+    if (!currentUser) return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    const employee = currentUser.employee;
+    if (!employee?.isActive || employee.mustResetPassword || !employee.role?.isActive ||
+      !employee.role.permissions.some((permission) => permission === "payment.cancel" || permission === "payment.collect")) {
+      return apiErrorResponse("ไม่มีสิทธิ์ยกเลิกรายการพร้อมเพย์", 403, "FORBIDDEN");
+    }
+    const parsed = await readJsonObject(request);
+    if (!parsed.ok) return parsed.response;
+    const raw = parsed.body.note;
+    if (raw !== undefined && raw !== null && typeof raw !== "string") {
+      return apiErrorResponse("หมายเหตุไม่ถูกต้อง", 400, "INVALID_INPUT");
+    }
+    const note = typeof raw === "string" ? raw.trim() || null : null;
+    if (note && note.length > 1000) return apiErrorResponse("หมายเหตุยาวเกินไป", 400, "INVALID_INPUT");
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_cancel_promptpay_request", {
+      p_booking_id: ids.bookingId, p_payment_id: ids.paymentId, p_note: note,
+    });
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์ยกเลิกรายการพร้อมเพย์", 403, "FORBIDDEN");
+    if (error?.code === "P0002") return apiErrorResponse("ไม่พบรายการชำระเงิน", 404, "NOT_FOUND");
+    if (error?.code === "22023" && error.message === "INVALID_STATUS_TRANSITION") {
+      return apiErrorResponse("เปลี่ยนสถานะไม่ได้ หรือคำขอยกเลิกไม่ตรงกับเดิม", 409, "INVALID_TRANSITION");
+    }
+    if (error?.code === "22023" || error?.code === "22P02") {
+      return apiErrorResponse("ข้อมูลยกเลิกไม่ถูกต้อง", 400, "INVALID_INPUT");
+    }
+    if (error || !isRecord(data) || data.id !== ids.paymentId ||
+      data.status !== "CANCELLED" || data.method !== "PROMPTPAY_QR") {
+      console.error("PromptPay cancellation RPC failed", error?.code);
+      return apiErrorResponse("ไม่สามารถยืนยันผล กรุณาตรวจสอบรายการก่อนลองใหม่", 500, "INTERNAL_ERROR");
+    }
+    return NextResponse.json({ payment: data });
+  } catch {
+    console.error("PromptPay cancellation failed");
+    return apiErrorResponse("ยกเลิกรายการไม่สำเร็จ กรุณาตรวจสอบรายการก่อนลองใหม่", 500, "INTERNAL_ERROR");
+  }
 }
 
 export async function refundPromptPayPayment(request: NextRequest, ids: Ids) {

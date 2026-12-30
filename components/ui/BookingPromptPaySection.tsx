@@ -371,7 +371,7 @@ export function BookingPromptPaySection({
           ? "รายการจะกลับไปรอตรวจสอบ และไม่นับเป็นยอดรับเงิน จนกว่าจะยืนยันใหม่"
           : action === "reject"
             ? "สถานะจะเป็น REJECTED และไม่นับเป็นยอดรับเงิน"
-            : undefined,
+            : "ตรวจสอบก่อนว่าไม่มีการโอนเงินแล้ว การยกเลิกในระบบไม่สามารถเพิกถอน QR ที่ส่งให้ลูกค้าไปแล้ว และไม่คืนเงินจริง",
       confirmLabel:
         action === "verify"
           ? "ยืนยัน"
@@ -401,6 +401,11 @@ export function BookingPromptPaySection({
       );
       const body = (await response.json()) as { message?: string };
       if (!response.ok) throw new Error(body.message ?? "ดำเนินการไม่สำเร็จ");
+      if (action === "cancel") {
+        setCreatedQrs((current) => current.filter((item) => item.paymentId !== paymentId));
+        setQrIndex(0);
+        setSlipFile(null);
+      }
       await load();
       onChanged();
     } catch (reason) {
