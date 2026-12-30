@@ -115,6 +115,9 @@ export function BookingPromptPaySection({
   const [slipViewer, setSlipViewer] = useState<SlipViewer | null>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
+  const creatingRef = useRef(false);
+  const createAttemptRef = useRef<{ key: string; ids: string[] } | null>(null);
+  const availableToCreate = Math.max(0, Math.round(((summary?.outstandingTotal ?? outstanding) - (summary?.pendingTotal ?? 0)) * 100) / 100);
 
   const activeQr = createdQrs[qrIndex] ?? null;
   const activePaymentId = activeQr?.paymentId ?? null;
@@ -195,10 +198,10 @@ export function BookingPromptPaySection({
       accounts.find((account) => account.isPrimary) ?? accounts[0] ?? null;
     setRecipients(
       primary
-        ? [{ accountId: primary.id, amount: Math.max(0, outstanding) }]
+        ? [{ accountId: primary.id, amount: Math.max(0, availableToCreate) }]
         : [],
     );
-    setPurpose(outstanding > 0 ? "PARTIAL" : "FULL");
+    setPurpose(availableToCreate > 0 ? "PARTIAL" : "FULL");
     setError("");
     setCreateOpen(true);
   };
@@ -211,7 +214,7 @@ export function BookingPromptPaySection({
       const used = current.reduce((sum, item) => sum + item.amount, 0);
       const remaining = Math.max(
         0,
-        Math.round((outstanding - used) * 100) / 100,
+        Math.round((availableToCreate - used) * 100) / 100,
       );
       return [...current, { accountId, amount: remaining }];
     });
@@ -226,8 +229,8 @@ export function BookingPromptPaySection({
   };
 
   const splitEvenly = () => {
-    if (!recipients.length || outstanding <= 0) return;
-    const cents = Math.round(outstanding * 100);
+    if (!recipients.length || availableToCreate <= 0) return;
+    const cents = Math.round(availableToCreate * 100);
     const base = Math.floor(cents / recipients.length);
     const remainder = cents - base * recipients.length;
     setRecipients(
@@ -240,62 +243,39 @@ export function BookingPromptPaySection({
   };
 
   const createPayment = async () => {
-    const lines = recipients.filter((item) => item.amount > 0);
-    if (!lines.length) {
-      setError("กรุณาเลือกผู้รับและระบุจำนวนเงิน");
+    if (creatingRef.current) return;
+    const lines = recipients.filter((item) => item.amount > 0).map((line) => ({
+      promptpayAccountId: line.accountId,
+      amount: Math.round(line.amount * 100) / 100,
+      purpose: recipients.length > 1 && purpose === "FULL" ? "PARTIAL" : purpose,
+    }));
+    if (!lines.length || selectedTotal > availableToCreate + 0.001) {
+      setError("กรุณาเลือกผู้รับและระบุยอดที่ยังสร้าง QR ได้");
       return;
     }
-    if (selectedTotal > outstanding + 0.001) {
-      setError("ยอดรวมของผู้รับต้องไม่เกินยอดคงเหลือ");
-      return;
+    const key = JSON.stringify([bookingId, lines]);
+    if (createAttemptRef.current?.key !== key) {
+      createAttemptRef.current = { key, ids: lines.map(() => crypto.randomUUID()) };
     }
-
+    const requestIds = createAttemptRef.current.ids;
+    creatingRef.current = true;
     setSaving(true);
     setError("");
     try {
-      const created: CreatedQrItem[] = [];
-      for (const line of lines) {
-        const linePurpose =
-          lines.length === 1 &&
-          purpose === "FULL" &&
-          Math.abs(line.amount - outstanding) < 0.001
-            ? "FULL"
-            : purpose === "FULL"
-              ? "PARTIAL"
-              : purpose;
-        const response = await fetch(
-          `/api/bookings/${bookingId}/promptpay-payments`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              promptpayAccountId: line.accountId,
-              purpose: linePurpose,
-              amount: line.amount,
-            }),
-          },
-        );
-        const body = (await response.json()) as {
-          message?: string;
-          payment?: PaymentListItem;
-          qr?: QrPayload;
-        };
-        if (!response.ok) {
-          throw new Error(body.message ?? "สร้างรายการไม่สำเร็จ");
-        }
-        if (body.payment && body.qr) {
-          created.push({
-            paymentId: body.payment.id,
-            status: body.payment.status,
-            qr: body.qr,
-            hasSlip: Boolean(body.payment.hasSlip),
-          });
-        }
+      const response = await fetch(`/api/bookings/${bookingId}/promptpay-payments`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lines: lines.map((line, index) => ({ ...line, requestId: requestIds[index] })) }),
+      });
+      const body = (await response.json()) as { message?: string; items?: Array<{ payment: PaymentListItem; qr: QrPayload }> };
+      if (!response.ok) throw new Error(body.message ?? "สร้างรายการไม่สำเร็จ");
+      if (!Array.isArray(body.items) || body.items.length !== lines.length ||
+        body.items.some((item, index) => !item.payment || !item.qr || item.payment.id !== requestIds[index])) {
+        throw new Error("ไม่สามารถยืนยันผล กรุณาตรวจสอบรายการก่อนลองใหม่");
       }
-      if (!created.length) {
-        throw new Error("สร้างรายการไม่สำเร็จ");
-      }
-      setCreatedQrs(created);
+      setCreatedQrs(body.items.map((item) => ({
+        paymentId: item.payment.id, status: item.payment.status, qr: item.qr, hasSlip: item.payment.hasSlip,
+      })));
+      createAttemptRef.current = null;
       setQrIndex(0);
       setSlipFile(null);
       setCreateOpen(false);
@@ -304,6 +284,7 @@ export function BookingPromptPaySection({
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "สร้างรายการไม่สำเร็จ");
     } finally {
+      creatingRef.current = false;
       setSaving(false);
     }
   };
@@ -496,7 +477,7 @@ export function BookingPromptPaySection({
         <PermissionGate anyOf={["payment.create", "payment.collect"]}>
           <button
             type="button"
-            disabled={outstanding <= 0 || accounts.length === 0}
+            disabled={loading || availableToCreate <= 0 || accounts.length === 0}
             onClick={openCreateModal}
             className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground disabled:opacity-50"
           >
@@ -617,7 +598,7 @@ export function BookingPromptPaySection({
 
       <Modal
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        onClose={() => { if (!creatingRef.current) setCreateOpen(false); }}
         title="รับชำระเงิน PromptPay"
       >
         <div className="space-y-3">
@@ -710,13 +691,13 @@ export function BookingPromptPaySection({
               value={purpose}
               onChange={(e) => {
                 const next = e.target.value as typeof purpose;
-                if (next === "FULL" && recipients.length > 1) {
+                if (next === "FULL" && (recipients.length > 1 || availableToCreate < (summary?.outstandingTotal ?? outstanding))) {
                   setPurpose("PARTIAL");
                   return;
                 }
                 setPurpose(next);
                 if (next === "FULL" && recipients.length === 1) {
-                  setRecipientAmount(recipients[0]!.accountId, outstanding);
+                  setRecipientAmount(recipients[0]!.accountId, availableToCreate);
                 }
               }}
               className="mt-1 w-full rounded-xl border border-border px-3 py-2"
@@ -725,7 +706,7 @@ export function BookingPromptPaySection({
                 <option
                   key={option.value}
                   value={option.value}
-                  disabled={option.value === "FULL" && recipients.length > 1}
+                  disabled={option.value === "FULL" && (recipients.length > 1 || availableToCreate < (summary?.outstandingTotal ?? outstanding))}
                 >
                   {option.label}
                   {option.value === "FULL" && recipients.length > 1
@@ -738,12 +719,12 @@ export function BookingPromptPaySection({
 
           <div className="flex items-center justify-between rounded-xl bg-background px-3 py-2 text-sm">
             <span className="text-muted-foreground">
-              เลือก {recipients.length} คน · คงเหลือ ฿
-              {outstanding.toLocaleString()}
+              เลือก {recipients.length} คน · สร้าง QR ได้อีก ฿
+              {availableToCreate.toLocaleString()}
             </span>
             <span
               className={`font-medium tabular-nums ${
-                selectedTotal > outstanding + 0.001
+                selectedTotal > availableToCreate + 0.001
                   ? "text-destructive"
                   : "text-foreground"
               }`}
@@ -758,7 +739,7 @@ export function BookingPromptPaySection({
               saving ||
               recipients.length === 0 ||
               selectedTotal <= 0 ||
-              selectedTotal > outstanding + 0.001
+              selectedTotal > availableToCreate + 0.001
             }
             onClick={() => void createPayment()}
             className="w-full rounded-xl bg-primary px-4 py-3 text-sm font-medium text-primary-foreground disabled:opacity-50"

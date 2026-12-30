@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   buildPromptPayPayload,
+  buildPromptPayQrDataUrl,
   extractCrcFromPayload,
   formatPromptPayAmount,
 } from "../../lib/payments/promptpay-qr";
@@ -56,4 +57,14 @@ test("national id identifier validates 13 digits", () => {
     amount: 1,
   });
   assert.ok(extractCrcFromPayload(payload));
+});
+
+test("synthetic QR renders a PNG for an exact two-decimal amount", async () => {
+  const { dataUrl, payload } = await buildPromptPayQrDataUrl({
+    identifier: "0000000000000", idType: "NATIONAL_ID_OR_TAX_ID", amount: 100.25,
+  });
+  assert.match(payload, /5406100\.25/);
+  assert.ok(extractCrcFromPayload(payload));
+  assert.ok(dataUrl.startsWith("data:image/png;base64,"));
+  assert.equal(Buffer.from(dataUrl.split(",")[1]!, "base64").subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
 });

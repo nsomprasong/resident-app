@@ -543,6 +543,7 @@ model Payment {
   promptpayAccountId           String?                @map("promptpay_account_id") @db.Uuid
   promptpayAccountNameSnapshot String?                @map("promptpay_account_name_snapshot")
   promptpayIdentifierMasked    String?                @map("promptpay_identifier_masked")
+  promptpayAccountVersion      DateTime?              @map("promptpay_account_version")
   paidAt                       DateTime?              @map("paid_at")
   submittedAt                  DateTime?              @map("submitted_at")
   verifiedAt                   DateTime?              @map("verified_at")

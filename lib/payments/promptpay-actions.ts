@@ -21,6 +21,7 @@ import {
   uploadPaymentSlipObject,
   createPaymentSlipSignedUrl,
 } from "@/lib/payments/slip-storage";
+import { maskPromptPayIdentifier } from "@/lib/settings/promptpay-accounts";
 import { buildPromptPayQrDataUrl } from "@/lib/payments/promptpay-qr";
 import { prisma } from "@/lib/prisma";
 import { NextRequest, NextResponse } from "next/server";
@@ -521,6 +522,19 @@ export async function getPromptPayQr(ids: Ids) {
       payment.status !== PaymentStatus.PENDING_VERIFICATION
     ) {
       return apiErrorResponse("สถานะนี้ไม่มี QR ที่ใช้งาน", 409, "INVALID_STATUS");
+    }
+    const booking = await prisma.booking.findUnique({ where: { id: ids.bookingId }, select: { status: true, closedAt: true } });
+    if (!booking || booking.status === "CANCELLED" || booking.closedAt) {
+      return apiErrorResponse("รายการจองนี้ไม่สามารถรับเงินเพิ่มได้", 409, "BOOKING_CLOSED");
+    }
+    const account = payment.promptpayAccount;
+    // Legacy receipts lack a version; only reprint when the account has not been edited since creation.
+    if (!account.isActive || (payment.promptpayAccountVersion
+      ? account.updatedAt.getTime() !== payment.promptpayAccountVersion.getTime()
+      : account.updatedAt > payment.createdAt) ||
+      account.accountName !== payment.promptpayAccountNameSnapshot ||
+      maskPromptPayIdentifier(account.identifier, account.idType) !== payment.promptpayIdentifierMasked) {
+      return apiErrorResponse("บัญชีผู้รับมีการเปลี่ยนแปลง ไม่สามารถเปิด QR เดิมได้", 409, "ACCOUNT_CHANGED");
     }
     const qr = await buildPromptPayQrDataUrl({
       identifier: payment.promptpayAccount.identifier,
