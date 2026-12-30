@@ -117,6 +117,7 @@ export function BookingPromptPaySection({
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const creatingRef = useRef(false);
   const submittingRef = useRef(false);
+  const reviewingRef = useRef(false);
   const createAttemptRef = useRef<{ key: string; ids: string[] } | null>(null);
   const availableToCreate = Math.max(0, Math.round(((summary?.outstandingTotal ?? outstanding) - (summary?.pendingTotal ?? 0)) * 100) / 100);
 
@@ -350,6 +351,8 @@ export function BookingPromptPaySection({
     paymentId: string,
     action: "verify" | "unverify" | "reject" | "cancel",
   ) => {
+    if (reviewingRef.current) return;
+    reviewingRef.current = true;
     const ok = await confirm({
       title:
         action === "verify"
@@ -375,7 +378,7 @@ export function BookingPromptPaySection({
               : "ยกเลิกบิล",
       tone: action === "verify" ? "warning" : "danger",
     });
-    if (!ok) return;
+    if (!ok) { reviewingRef.current = false; return; }
     const noteValue =
       action === "reject"
         ? "ปฏิเสธโดยเจ้าหน้าที่"
@@ -389,21 +392,20 @@ export function BookingPromptPaySection({
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ note: noteValue }),
+          body: JSON.stringify({ note: noteValue, ...(action === "cancel" ? {} : { requestId: crypto.randomUUID() }) }),
         },
       );
       const body = (await response.json()) as { message?: string };
       if (!response.ok) throw new Error(body.message ?? "ดำเนินการไม่สำเร็จ");
-      if (action === "cancel") {
-        setCreatedQrs((current) => current.filter((item) => item.paymentId !== paymentId));
-        setQrIndex(0);
-        setSlipFile(null);
-      }
+      setCreatedQrs((current) => current.filter((item) => item.paymentId !== paymentId));
+      setQrIndex(0);
+      setSlipFile(null);
       await load();
       onChanged();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "ดำเนินการไม่สำเร็จ");
     } finally {
+      reviewingRef.current = false;
       setSaving(false);
     }
   };
