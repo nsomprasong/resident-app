@@ -1,14 +1,13 @@
 import { OrderStatus } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
+  isRecord,
   readJsonObject,
   validationErrorResponse,
   type ValidationIssue,
 } from "@/lib/api/validation";
-import { getCurrentUser } from "@/lib/auth/current-user";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { canTransitionOrderStatus } from "@/lib/orders/kitchen-workflow";
-import { prisma } from "@/lib/prisma";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { createClient } from "@/lib/supabase/server";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function PATCH(
@@ -17,7 +16,11 @@ export async function PATCH(
 ) {
   try {
     const { orderId } = await params;
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("order.kitchen");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized" || authorization.currentUser.employee?.mustResetPassword) {
+      return apiErrorResponse("ไม่มีสิทธิ์ดำเนินงานครัว", 403, "FORBIDDEN");
+    }
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -36,47 +39,26 @@ export async function PATCH(
     }
 
     const nextStatus = statusValue as OrderStatus;
-    const result = await prisma.$transaction(async (tx) => {
-      const order = await tx.order.findUnique({
-        where: { id: orderId },
-        select: { id: true, number: true, status: true },
-      });
-
-      if (!order) throw new Error("NOT_FOUND");
-      if (!canTransitionOrderStatus(order.status, nextStatus)) {
-        throw new Error("INVALID_TRANSITION");
-      }
-
-      const updated = await tx.order.update({
-        where: { id: orderId },
-        data: { status: nextStatus },
-        select: { id: true, number: true, status: true },
-      });
-
-      return { previousStatus: order.status, updated };
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_change_order_kitchen_status", {
+      p_order_id: orderId, p_status: nextStatus,
     });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "ORDER_STATUS_UPDATED",
-      entityType: "ORDER",
-      entityId: result.updated.id,
-      metadata: {
-        number: result.updated.number,
-        previousStatus: result.previousStatus,
-        status: result.updated.status,
-      },
-    });
-
-    return NextResponse.json(result.updated);
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์ดำเนินงานครัว", 403, "FORBIDDEN");
+    if (error?.code === "P0002" || error?.code === "22023") throw new Error(error.message);
+    if (error?.code === "22P02") throw new Error("INVALID_INPUT");
+    if (error || !isRecord(data) || data.id !== orderId.toLowerCase() || data.status !== nextStatus || typeof data.number !== "string") {
+      console.error("Kitchen status RPC failed", error?.code);
+      return apiErrorResponse("ไม่สามารถยืนยันสถานะออเดอร์ กรุณาโหลดข้อมูลใหม่", 500, "INTERNAL_ERROR");
+    }
+    return NextResponse.json(data);
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     if (message === "NOT_FOUND") {
       return apiErrorResponse("ไม่พบออเดอร์", 404, "NOT_FOUND");
     }
+    if (message === "INVALID_INPUT") return apiErrorResponse("ข้อมูลออเดอร์ไม่ถูกต้อง", 400, "INVALID_INPUT");
+    if (message === "BOOKING_CLOSED") return apiErrorResponse("รายการจองนี้ปิดหรือยกเลิกแล้ว", 409, "BOOKING_CLOSED");
+    if (message === "ORDER_CHANGED") return apiErrorResponse("ออเดอร์ถูกเปลี่ยนแปลง กรุณาโหลดข้อมูลใหม่", 409, "ORDER_CHANGED");
     if (message === "INVALID_TRANSITION") {
       return apiErrorResponse(
         "ไม่สามารถเปลี่ยนสถานะออเดอร์ได้",

@@ -1,7 +1,7 @@
 "use client";
 
 import { CookingPot, RefreshCw, Search } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   deriveKitchenMetrics,
@@ -24,6 +24,7 @@ export default function KitchenPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const updatingRef = useRef(false);
   const [query, setQuery] = useState("");
   const [productType, setProductType] = useState<ProductTypeFilter>("ALL");
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
@@ -62,6 +63,8 @@ export default function KitchenPage() {
   }, [loadOrders]);
 
   const updateStatus = async (orderId: string, status: KitchenOrderStatus) => {
+    if (updatingRef.current) return;
+    updatingRef.current = true;
     setUpdatingId(orderId);
     setError("");
     try {
@@ -71,11 +74,16 @@ export default function KitchenPage() {
         body: JSON.stringify({ status }),
       });
 
-      if (!response.ok) throw new Error("UPDATE_FAILED");
+      if (!response.ok) {
+        const result = (await response.json()) as { message?: string };
+        throw new Error(result.message ?? "อัปเดตสถานะออเดอร์ไม่สำเร็จ");
+      }
       await loadOrders();
-    } catch {
-      setError("อัปเดตสถานะออเดอร์ไม่สำเร็จ");
+    } catch (reason) {
+      await loadOrders();
+      setError(reason instanceof Error ? reason.message : "อัปเดตสถานะออเดอร์ไม่สำเร็จ");
     } finally {
+      updatingRef.current = false;
       setUpdatingId(null);
     }
   };
