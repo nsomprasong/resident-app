@@ -57,7 +57,7 @@ export async function GET(_request: NextRequest, context: RouteContext) {
       }),
       prisma.paymentRefund.findMany({
         where: { bookingId },
-        select: { amount: true },
+        select: { amount: true, paymentId: true },
       }),
     ]);
 

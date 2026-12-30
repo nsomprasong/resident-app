@@ -1,4 +1,5 @@
 import { PaymentStatus } from "@/generated/prisma/client";
+import { isStandaloneRefund } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
 import {
   endOfUtcMonth,
@@ -12,9 +13,9 @@ export async function GET() {
   try {
     const monthStart = startOfUtcMonth(new Date());
     const monthEnd = endOfUtcMonth(new Date());
-    const payments = await prisma.payment.findMany({
+    const [payments, refunds] = await Promise.all([prisma.payment.findMany({
       where: {
-        status: { in: [PaymentStatus.PAID, PaymentStatus.REFUNDED] },
+        status: { in: [PaymentStatus.PAID, PaymentStatus.VERIFIED, PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED] },
         paidAt: { gte: monthStart, lt: monthEnd },
       },
       include: {
@@ -26,9 +27,36 @@ export async function GET() {
           },
         },
         channel: { select: { name: true } },
+        refunds: { select: { id: true }, take: 1 },
       },
       orderBy: { paidAt: "asc" },
-    });
+    }), prisma.paymentRefund.findMany({
+      where: { createdAt: { gte: monthStart, lt: monthEnd } },
+      include: { payment: { include: { channel: { select: { name: true } } } },
+        booking: { select: { reference: true, guest: { select: { firstName: true, lastName: true } }, tourGroup: { select: { name: true } } } } },
+    })]);
+    const customerName = (booking: (typeof payments)[number]["booking"]) =>
+      booking.tourGroup?.name ?? [booking.guest?.firstName, booking.guest?.lastName].filter(Boolean).join(" ");
+    const events = [
+      ...payments.map((payment) => ({
+        date: payment.paidAt,
+        booking_reference: payment.booking.reference,
+        customer_name: customerName(payment.booking),
+        status: payment.status === PaymentStatus.REFUNDED && payment.refunds.length ? PaymentStatus.VERIFIED : payment.status,
+        method: payment.method,
+        channel: payment.channel?.name ?? "",
+        amount: isStandaloneRefund(payment.status, payment.refunds.length > 0) ? -Number(payment.amount) : Number(payment.amount),
+      })),
+      ...refunds.map((refund) => ({
+        date: refund.createdAt,
+        booking_reference: refund.booking.reference,
+        customer_name: customerName(refund.booking),
+        status: PaymentStatus.REFUNDED,
+        method: refund.payment.method,
+        channel: refund.payment.channel?.name ?? "",
+        amount: -Number(refund.amount),
+      })),
+    ].sort((a, b) => (a.date?.getTime() ?? 0) - (b.date?.getTime() ?? 0));
 
     const csv = toCsv(
       [
@@ -40,21 +68,9 @@ export async function GET() {
         "channel",
         "amount",
       ],
-      payments.map((payment) => ({
-        paid_date: payment.paidAt ? formatReportDate(payment.paidAt) : "",
-        booking_reference: payment.booking.reference,
-        customer_name:
-          payment.booking.tourGroup?.name ??
-          [payment.booking.guest?.firstName, payment.booking.guest?.lastName]
-            .filter(Boolean)
-            .join(" "),
-        status: payment.status,
-        method: payment.method,
-        channel: payment.channel?.name ?? "",
-        amount:
-          payment.status === PaymentStatus.REFUNDED
-            ? -Number(payment.amount)
-            : Number(payment.amount),
+      events.map(({ date, ...event }) => ({
+        paid_date: date ? formatReportDate(date) : "",
+        ...event,
       })),
     );
 

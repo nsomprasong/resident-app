@@ -15,8 +15,8 @@ import {
   availableRaftStatuses,
   availableRoomStatuses,
 } from "@/lib/bookings/availability";
-import { calculateNetRevenue, calculateRate } from "@/lib/dashboard/metrics";
-import { calculateBookingFinancialSummary } from "@/lib/payments/financial-summary";
+import { calculateRate } from "@/lib/dashboard/metrics";
+import { calculateBookingFinancialSummary, calculateReceiptTotals } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
 import { endOfUtcMonth, startOfUtcMonth } from "@/lib/reports/reporting";
 
@@ -37,6 +37,7 @@ export default async function ReportPage() {
 
   const [
     payments,
+    refunds,
     rooms,
     rafts,
     activeRoomBookings,
@@ -46,11 +47,12 @@ export default async function ReportPage() {
   ] = await Promise.all([
     prisma.payment.findMany({
       where: {
-        status: { in: [PaymentStatus.PAID, PaymentStatus.REFUNDED] },
+        status: { in: [PaymentStatus.PAID, PaymentStatus.VERIFIED, PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED] },
         paidAt: { gte: monthStart, lt: monthEnd },
       },
-      select: { amount: true, status: true },
+      select: { amount: true, status: true, refunds: { select: { id: true }, take: 1 } },
     }),
+    prisma.paymentRefund.findMany({ where: { createdAt: { gte: monthStart, lt: monthEnd } }, select: { amount: true } }),
     prisma.room.findMany({ select: { id: true, status: true } }),
     prisma.raft.findMany({ select: { id: true, status: true } }),
     prisma.bookingRoom.findMany({
@@ -76,13 +78,14 @@ export default async function ReportPage() {
     prisma.booking.findMany({
       where: {
         status: { in: [BookingStatus.CHECKED_OUT, BookingStatus.CANCELLED] },
-        payments: { some: { status: { in: [PaymentStatus.PAID, PaymentStatus.REFUNDED] } } },
+        payments: { some: { status: { in: [PaymentStatus.PAID, PaymentStatus.VERIFIED, PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED] } } },
       },
       include: {
         guest: true,
         tourGroup: true,
         charges: true,
-        payments: { where: { status: { in: [PaymentStatus.PAID, PaymentStatus.REFUNDED] } } },
+        payments: { where: { status: { in: [PaymentStatus.PAID, PaymentStatus.VERIFIED, PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED] } } },
+        paymentRefunds: { select: { amount: true, paymentId: true } },
         orders: {
           where: { status: { not: "CANCELLED" } },
           include: { items: true },
@@ -107,18 +110,8 @@ export default async function ReportPage() {
     (raft) =>
       !availableRaftStatuses.includes(raft.status) || occupiedRaftIds.has(raft.id),
   ).length;
-  const netRevenue = calculateNetRevenue(payments);
-  const paidTotal = payments.reduce(
-    (sum, payment) =>
-      payment.status === PaymentStatus.PAID ? sum + Number(payment.amount) : sum,
-    0,
-  );
-  const refundedTotal = payments.reduce(
-    (sum, payment) =>
-      payment.status === PaymentStatus.REFUNDED
-        ? sum + Number(payment.amount)
-        : sum,
-    0,
+  const { netPaidTotal: netRevenue, paidTotal, refundedTotal } = calculateReceiptTotals(
+    payments.map((payment) => ({ ...payment, hasLinkedRefund: payment.refunds.length > 0 })), refunds,
   );
   const roomOccupancyRate = calculateRate(unavailableRooms, rooms.length);
   const raftOccupancyRate = calculateRate(unavailableRafts, rafts.length);
@@ -207,6 +200,7 @@ export default async function ReportPage() {
                   charges: booking.charges,
                   orders: booking.orders,
                   payments: booking.payments,
+                  paymentRefunds: booking.paymentRefunds,
                 });
                 const customerName =
                   booking.tourGroup?.name ??

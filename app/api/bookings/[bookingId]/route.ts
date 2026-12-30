@@ -11,7 +11,7 @@ import {
 } from "@/lib/api/validation";
 import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
 import { compareRoomsByZoneAndNumber } from "@/lib/bookings/room-sort";
-import { calculateBookingFinancialSummary, calculateManualRefundable } from "@/lib/payments/financial-summary";
+import { calculateBookingFinancialSummary, calculateManualRefundable, isStandaloneRefund } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
 import { createClient } from "@/lib/supabase/server";
 import { NextRequest, NextResponse } from "next/server";
@@ -72,7 +72,7 @@ export async function GET(
         payments: {
           orderBy: { createdAt: "desc" },
         },
-        paymentRefunds: { select: { amount: true, paymentId: true } },
+        paymentRefunds: { select: { id: true, amount: true, paymentId: true } },
         orders: {
           where: { status: { not: "CANCELLED" } },
           include: {
@@ -99,6 +99,7 @@ export async function GET(
       payments: booking.payments,
       paymentRefunds: booking.paymentRefunds,
     });
+    const linkedRefundIds = new Set(booking.paymentRefunds.map((refund) => refund.paymentId));
     return NextResponse.json({
       id: booking.id,
       reference: booking.reference,
@@ -192,7 +193,7 @@ export async function GET(
           };
         }),
       ),
-      payments: booking.payments
+      payments: [...booking.payments
         .filter((payment) =>
           ["PAID", "VERIFIED", "REFUNDED", "PARTIALLY_REFUNDED"].includes(
             payment.status,
@@ -203,16 +204,18 @@ export async function GET(
           type: "PAYMENT",
           title:
             payment.reference ||
-            (payment.status === "REFUNDED"
+            (isStandaloneRefund(payment.status, linkedRefundIds.has(payment.id))
               ? "คืนเงิน"
               : index === 0
                 ? "เงินมัดจำ"
                 : "รับชำระเงิน"),
           price:
-            payment.status === "REFUNDED"
+            isStandaloneRefund(payment.status, linkedRefundIds.has(payment.id))
               ? -Number(payment.amount)
               : Number(payment.amount),
-        })),
+        })), ...booking.paymentRefunds.map((refund) => ({
+          id: refund.id, type: "PAYMENT", title: "คืนเงินพร้อมเพย์", price: -Number(refund.amount),
+        }))],
       totals: {
         charges: financialSummary.chargeTotal,
         orders: financialSummary.extraOrderTotal,

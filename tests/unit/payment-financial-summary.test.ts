@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { calculateBookingFinancialSummary, calculateManualRefundable } from "../../lib/payments/financial-summary";
+import { calculateBookingFinancialSummary, calculateManualRefundable, calculateReceiptTotals } from "../../lib/payments/financial-summary";
 
 test("financial summary separates gross paid, refunds, net paid, and outstanding", () => {
   const summary = calculateBookingFinancialSummary({
@@ -91,4 +91,30 @@ test("manual refundable is conservatively capped by overall balance", () => {
     { id: "qr", amount: 20, status: "PARTIALLY_REFUNDED" },
   ], [{ paymentId: "qr", amount: 30 }]), 90);
   assert.equal(calculateManualRefundable([{ id: "qr", amount: 999, status: "VERIFIED" }], []), 0);
+});
+
+test("full linked QR refund does not debit the original twice", () => {
+  const summary = calculateBookingFinancialSummary({
+    charges: [{ amount: "100.30" }],
+    orders: [],
+    payments: [
+      { id: "cash", amount: 100.3, status: "PAID" },
+      { id: "full", amount: 200, status: "REFUNDED" },
+      { id: "partial", amount: 60.25, status: "PARTIALLY_REFUNDED" },
+      { id: "standalone", amount: 10.1, status: "REFUNDED" },
+    ],
+    paymentRefunds: [{ paymentId: "full", amount: 200 }, { paymentId: "partial", amount: 50.15 }],
+  });
+  assert.equal(summary.paidTotal, 360.55);
+  assert.equal(summary.refundedTotal, 260.25);
+  assert.equal(summary.netPaidTotal, 100.3);
+  assert.equal(summary.outstandingTotal, 0);
+});
+test("period revenue counts original receipt and refund in their respective windows", () => {
+  assert.deepEqual(calculateReceiptTotals([{ amount: 100, status: "REFUNDED", hasLinkedRefund: true }]),
+    { paidTotal: 100, refundedTotal: 0, netPaidTotal: 100 });
+  assert.deepEqual(calculateReceiptTotals([], [{ amount: 100 }]),
+    { paidTotal: 0, refundedTotal: 100, netPaidTotal: -100 });
+  assert.deepEqual(calculateReceiptTotals([{ amount: 100, status: "REFUNDED" }]),
+    { paidTotal: 0, refundedTotal: 100, netPaidTotal: -100 });
 });

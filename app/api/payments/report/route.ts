@@ -1,4 +1,5 @@
 import { apiErrorResponse } from "@/lib/api/validation";
+import { calculateReceiptTotals, isPendingPaymentStatus } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
 import { PaymentStatus } from "@/generated/prisma/client";
 import { NextRequest, NextResponse } from "next/server";
@@ -34,38 +35,16 @@ export async function GET(request: NextRequest) {
       take: 200,
     });
 
-    const verified = payments.filter((p) =>
-      (
-        [
-          PaymentStatus.PAID,
-          PaymentStatus.VERIFIED,
-          PaymentStatus.PARTIALLY_REFUNDED,
-        ] as PaymentStatus[]
-      ).includes(p.status),
+    const totals = calculateReceiptTotals(
+      payments.map((payment) => ({ ...payment, hasLinkedRefund: payment.refunds.length > 0 })),
+      payments.flatMap((payment) => payment.refunds),
     );
-    const pending = payments.filter((p) =>
-      (
-        [
-          PaymentStatus.AWAITING_PAYMENT,
-          PaymentStatus.PENDING_VERIFICATION,
-        ] as PaymentStatus[]
-      ).includes(p.status),
-    );
-    const refundedTotal =
-      payments
-        .filter((p) => p.status === PaymentStatus.REFUNDED)
-        .reduce((sum, p) => sum + Number(p.amount), 0) +
-      payments.reduce(
-        (sum, p) =>
-          sum + p.refunds.reduce((sub, r) => sub + Number(r.amount), 0),
-        0,
-      );
-
     const summary = {
       count: payments.length,
-      verifiedTotal: verified.reduce((sum, p) => sum + Number(p.amount), 0),
-      pendingTotal: pending.reduce((sum, p) => sum + Number(p.amount), 0),
-      refundedTotal,
+      verifiedTotal: totals.paidTotal,
+      pendingTotal: payments.filter((payment) => isPendingPaymentStatus(payment.status))
+        .reduce((sum, payment) => sum + Math.round(Number(payment.amount) * 100), 0) / 100,
+      refundedTotal: totals.refundedTotal,
     };
 
     return NextResponse.json({

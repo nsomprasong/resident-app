@@ -16,7 +16,8 @@ import {
   availableRaftStatuses,
   availableRoomStatuses,
 } from "@/lib/bookings/availability";
-import { calculateNetRevenue, calculateRate } from "@/lib/dashboard/metrics";
+import { calculateRate } from "@/lib/dashboard/metrics";
+import { calculateReceiptTotals } from "@/lib/payments/financial-summary";
 import { prisma } from "@/lib/prisma";
 
 // Live occupancy and financial metrics must never be generated at build time.
@@ -90,6 +91,7 @@ export default async function DashboardPage() {
     todayBookings,
     openInspections,
     monthlyPayments,
+    monthlyRefunds,
     todayPosSales,
     openPosShifts,
     lowStockProducts,
@@ -132,11 +134,12 @@ export default async function DashboardPage() {
     }),
     prisma.payment.findMany({
       where: {
-        status: { in: [PaymentStatus.PAID, PaymentStatus.REFUNDED] },
+        status: { in: [PaymentStatus.PAID, PaymentStatus.VERIFIED, PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED] },
         paidAt: { gte: monthStart },
       },
-      select: { amount: true, status: true },
+      select: { amount: true, status: true, refunds: { select: { id: true }, take: 1 } },
     }),
+    prisma.paymentRefund.findMany({ where: { createdAt: { gte: monthStart } }, select: { amount: true } }),
     prisma.posSale.aggregate({
       where: {
         soldAt: { gte: today },
@@ -167,7 +170,7 @@ export default async function DashboardPage() {
     (inspection) => inspection.status !== "COMPLETED",
   ).length;
   const completedInspections = openInspections.length - pendingInspections;
-  const netRevenue = calculateNetRevenue(monthlyPayments);
+  const netRevenue = calculateReceiptTotals(monthlyPayments.map((payment) => ({ ...payment, hasLinkedRefund: payment.refunds.length > 0 })), monthlyRefunds).netPaidTotal;
   const todayPosNetSales = Number(todayPosSales._sum.netTotal ?? 0);
 
   return (

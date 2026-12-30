@@ -15,11 +15,13 @@ type OrderLike = {
 };
 
 type PaymentLike = {
+  id?: string;
   amount: MoneyValue;
   status: string;
 };
 
 type RefundLike = {
+  paymentId?: string;
   amount: MoneyValue;
 };
 
@@ -31,8 +33,8 @@ export type BookingFinancialSummaryInput = {
   paymentRefunds?: RefundLike[];
 };
 
-function moneyToNumber(value: MoneyValue) {
-  return Number(value);
+function moneyToCents(value: MoneyValue) {
+  return Math.round(Number(value) * 100);
 }
 
 const VERIFIED_STATUSES = new Set<string>([
@@ -54,58 +56,55 @@ export function isPendingPaymentStatus(status: string) {
   return PENDING_STATUSES.has(status);
 }
 
+/** A fully refunded original receipt is still a positive receipt event.
+ * Only standalone REFUNDED rows represent a negative event. */
+export function isStandaloneRefund(status: string, hasLinkedRefund: boolean) {
+  return status === PaymentStatus.REFUNDED && !hasLinkedRefund;
+}
+
+export function isReceivedPayment(status: string, hasLinkedRefund: boolean) {
+  return isVerifiedPaymentStatus(status) || (status === PaymentStatus.REFUNDED && hasLinkedRefund);
+}
+
+/** Receipt and refund events can have different dates. Callers using a date
+ * window must select linked refund events by their own createdAt. */
+export function calculateReceiptTotals(
+  payments: Array<PaymentLike & { hasLinkedRefund?: boolean }>,
+  refundEvents: RefundLike[] = [],
+) {
+  let paid = 0;
+  let refunded = 0;
+  for (const payment of payments) {
+    if (isReceivedPayment(payment.status, !!payment.hasLinkedRefund)) paid += moneyToCents(payment.amount);
+    else if (isStandaloneRefund(payment.status, !!payment.hasLinkedRefund)) refunded += moneyToCents(payment.amount);
+  }
+  refunded += refundEvents.reduce((sum, refund) => sum + moneyToCents(refund.amount), 0);
+  return { paidTotal: paid / 100, refundedTotal: refunded / 100, netPaidTotal: (paid - refunded) / 100 };
+}
+
 export function calculateBookingFinancialSummary({
   charges,
   orders,
   payments,
   paymentRefunds = [],
 }: BookingFinancialSummaryInput) {
-  const chargeTotal = charges.reduce(
-    (sum, item) => sum + moneyToNumber(item.amount),
-    0,
+  const chargeCents = charges.reduce((sum, item) => sum + moneyToCents(item.amount), 0);
+  const extraOrderCents = orders.reduce((sum, order) =>
+    sum + order.items.reduce((sub, item) =>
+      sub + (item.isExtra ? moneyToCents(item.unitPrice) * item.quantity : 0), 0), 0);
+  const linked = new Set(paymentRefunds.flatMap((refund) => refund.paymentId ? [refund.paymentId] : []));
+  const paymentTotals = calculateReceiptTotals(
+    payments.map((payment) => ({ ...payment, hasLinkedRefund: !!payment.id && linked.has(payment.id) })),
+    paymentRefunds,
   );
-  const extraOrderTotal = orders.reduce(
-    (sum, order) =>
-      sum +
-      order.items.reduce(
-        (sub, item) =>
-          sub +
-          (item.isExtra ? moneyToNumber(item.unitPrice) * item.quantity : 0),
-        0,
-      ),
-    0,
-  );
-  const paidTotal = payments.reduce(
-    (sum, payment) =>
-      payment.status === PaymentStatus.PAID ||
-      payment.status === PaymentStatus.VERIFIED ||
-      payment.status === PaymentStatus.PARTIALLY_REFUNDED
-        ? sum + moneyToNumber(payment.amount)
-        : sum,
-    0,
-  );
-  const legacyRefundedTotal = payments.reduce(
-    (sum, payment) =>
-      payment.status === PaymentStatus.REFUNDED
-        ? sum + moneyToNumber(payment.amount)
-        : sum,
-    0,
-  );
-  const linkedRefundTotal = paymentRefunds.reduce(
-    (sum, item) => sum + moneyToNumber(item.amount),
-    0,
-  );
-  const refundedTotal = legacyRefundedTotal + linkedRefundTotal;
-  const pendingTotal = payments.reduce(
-    (sum, payment) =>
-      isPendingPaymentStatus(payment.status)
-        ? sum + moneyToNumber(payment.amount)
-        : sum,
-    0,
-  );
-  const netPaidTotal = paidTotal - refundedTotal;
-  const grandTotal = chargeTotal + extraOrderTotal;
-
+  const paidTotal = paymentTotals.paidTotal;
+  const refundedTotal = paymentTotals.refundedTotal;
+  const pendingTotal = payments.reduce((sum, payment) =>
+    isPendingPaymentStatus(payment.status) ? sum + moneyToCents(payment.amount) : sum, 0) / 100;
+  const netPaidTotal = paymentTotals.netPaidTotal;
+  const grandTotal = (chargeCents + extraOrderCents) / 100;
+  const chargeTotal = chargeCents / 100;
+  const extraOrderTotal = extraOrderCents / 100;
   return {
     chargeTotal,
     extraOrderTotal,
@@ -114,7 +113,7 @@ export function calculateBookingFinancialSummary({
     pendingTotal,
     netPaidTotal,
     grandTotal,
-    outstandingTotal: Math.max(0, grandTotal - netPaidTotal),
+    outstandingTotal: Math.max(0, chargeCents + extraOrderCents - moneyToCents(netPaidTotal)) / 100,
     refundableTotal: Math.max(0, netPaidTotal),
   };
 }

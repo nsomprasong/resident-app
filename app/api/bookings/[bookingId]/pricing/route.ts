@@ -245,8 +245,8 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
               },
             },
           },
-          payments: { select: { amount: true, status: true } },
-          paymentRefunds: { select: { amount: true } },
+          payments: { select: { id: true, amount: true, status: true } },
+          paymentRefunds: { select: { amount: true, paymentId: true } },
           orders: {
             where: { status: { not: "CANCELLED" } },
             select: {

@@ -34,7 +34,8 @@ export async function GET() {
                 guest: true,
                 tourGroup: true,
                 charges: true,
-                payments: { where: { status: "PAID" } },
+                payments: { select: { id: true, amount: true, status: true } },
+                paymentRefunds: { select: { amount: true, paymentId: true } },
                 orders: {
                   where: { status: { not: "CANCELLED" } },
                   include: { items: true },
@@ -65,6 +66,7 @@ export async function GET() {
           charges: booking.charges,
           orders: booking.orders,
           payments: booking.payments,
+          paymentRefunds: booking.paymentRefunds,
         });
         return {
           id: inspection.id,
