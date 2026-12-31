@@ -15,6 +15,8 @@ const permissions = {
   payment_channel: "payment_channel.manage",
   charge_template: "booking.write",
   promptpay_account: "payment.promptpay_settings.manage",
+  pos_category: "pos.product.manage",
+  pos_settings: "pos.settings.manage",
 } as const satisfies Record<string, Permission>;
 
 type MasterEntity = keyof typeof permissions;
@@ -39,13 +41,14 @@ export async function mutateMaster(
     if (error.code === "23505") return { ok: false as const, response: validationErrorResponse("ชื่อหรือหมายเลขนี้มีอยู่แล้ว", [{ path: entity === "room" || entity === "raft" ? "number" : "name", message: "ข้อมูลซ้ำ" }]) };
     if (error.code === "23503") return { ok: false as const, response: apiErrorResponse("ยังมีข้อมูลอ้างอิงหรือความสัมพันธ์เปลี่ยนแปลง กรุณาโหลดข้อมูลใหม่", 409, "DEPENDENCY_BLOCKED") };
     const conflicts: Record<string, string> = {
+      CATEGORY_IN_USE: "ลบไม่ได้ เพราะยังมีสินค้าในหมวดนี้",
       ROOM_TYPE_IN_USE: "ลบไม่ได้ เพราะยังมีห้องใช้ประเภทนี้ — กรุณาย้ายห้องก่อน",
       ROOM_OCCUPIED: "ไม่สามารถเปลี่ยนสถานะห้องที่กำลังมีผู้เข้าพัก",
       ROOM_INSPECTION_PENDING: "ห้องยังมีงานตรวจหลังเช็กเอาต์ที่ไม่เสร็จ",
     };
     if (error.code === "22023" || error.code === "22P02" || error.code === "22003") {
       if (conflicts[error.message]) return { ok: false as const, response: apiErrorResponse(conflicts[error.message], 409, error.message) };
-      const relationFields: Record<string, string> = { INVALID_ZONE: "zoneId", INVALID_ROOM_TYPE: "roomTypeId", INVALID_PRODUCT_TYPE: "typeId", INVALID_CATEGORY: "categoryId", INVALID_ITEMS: "items", INVALID_IDENTIFIER: "identifier" };
+      const relationFields: Record<string, string> = { INVALID_ZONE: "zoneId", INVALID_ROOM_TYPE: "roomTypeId", INVALID_PRODUCT_TYPE: "typeId", INVALID_CATEGORY: "categoryId", INVALID_ITEMS: "items", INVALID_IDENTIFIER: "identifier", INVALID_RECEIPT_PREFIX: "receiptPrefix" };
       if (relationFields[error.message]) return { ok: false as const, response: validationErrorResponse("ความสัมพันธ์ข้อมูลไม่ถูกต้อง", [{ path: relationFields[error.message], message: "ไม่พบข้อมูลหรือข้อมูลนี้ปิดใช้งานอยู่" }]) };
       return { ok: false as const, response: apiErrorResponse("ข้อมูลพื้นฐานไม่ถูกต้อง กรุณาตรวจสอบและลองใหม่", 400, "INVALID_INPUT") };
     }

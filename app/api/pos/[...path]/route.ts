@@ -21,6 +21,7 @@ import {
 } from "@/lib/pos/sequences";
 import { applyStockChange } from "@/lib/pos/stock";
 import { prisma } from "@/lib/prisma";
+import { mutateMaster } from "@/lib/settings/cloudflare-master-mutation";
 import { maskPromptPayIdentifier } from "@/lib/settings/promptpay-accounts";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -170,7 +171,13 @@ export async function POST(request: NextRequest, context: Context) {
   const path = (await context.params).path.join("/");
   const parsed = await body(request); if (!parsed.ok) return parsed.response;
   try {
-    if (path === "categories") return NextResponse.json(await prisma.posCategory.create({ data: { name: text(parsed.body, "name"), sortOrder: Number(parsed.body.sortOrder ?? 0) } }), { status: 201 });
+    if (path === "categories") {
+      const result = await mutateMaster("pos_category", "create", null, { name: text(parsed.body, "name"), sortOrder: Number(parsed.body.sortOrder ?? 0) });
+      if (!result.ok) return result.response;
+      const saved = await prisma.posCategory.findUnique({ where: { id: result.id } });
+      if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+      return NextResponse.json(saved, { status: 201 });
+    }
     if (path === "products") {
       const created = await prisma.$transaction(async (tx) => {
         const sku = await nextSkuNumber(tx);
@@ -301,7 +308,17 @@ export async function PATCH(request: NextRequest, context: Context) {
   const actor = await authorized(request); if (!actor) return apiErrorResponse("ไม่มีสิทธิ์เข้าถึง", 403, "FORBIDDEN");
   const path = (await context.params).path.join("/"); const parsed = await body(request); if (!parsed.ok) return parsed.response;
   try {
-    if (path.startsWith("categories/")) return NextResponse.json(await prisma.posCategory.update({ where: { id: path.split("/")[1] }, data: { ...(typeof parsed.body.name === "string" ? { name: parsed.body.name.trim() } : {}), ...(typeof parsed.body.isActive === "boolean" ? { isActive: parsed.body.isActive } : {}), ...(typeof parsed.body.sortOrder === "number" ? { sortOrder: parsed.body.sortOrder } : {}) } }));
+    if (path.startsWith("categories/")) {
+      const result = await mutateMaster("pos_category", "update", path.split("/")[1], {
+        ...(typeof parsed.body.name === "string" ? { name: parsed.body.name.trim() } : {}),
+        ...(typeof parsed.body.isActive === "boolean" ? { isActive: parsed.body.isActive } : {}),
+        ...(typeof parsed.body.sortOrder === "number" ? { sortOrder: parsed.body.sortOrder } : {}),
+      });
+      if (!result.ok) return result.response;
+      const saved = await prisma.posCategory.findUnique({ where: { id: result.id } });
+      if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+      return NextResponse.json(saved);
+    }
     if (path.startsWith("products/")) {
       return NextResponse.json(
         await prisma.posProduct.update({
@@ -344,7 +361,16 @@ export async function PATCH(request: NextRequest, context: Context) {
       );
     }
     if (path.startsWith("holds/")) return NextResponse.json(await prisma.posHold.update({ where: { id: path.split("/")[1] }, data: { ...(parsed.body.action === "resume" ? { status: "RESUMED", resumedAt: new Date() } : {}), ...(parsed.body.action === "cancel" ? { status: "CANCELLED" } : {}), ...(typeof parsed.body.note === "string" ? { note: parsed.body.note.trim() } : {}) } }));
-    if (path === "settings") { const allowed = ["allowNegativeStock", "receiptPrefix", "maxRefundDays", "defaultLowStock", "storeName"]; const results = await Promise.all(allowed.filter((key) => key in parsed.body).map((key) => prisma.posSetting.upsert({ where: { key }, create: { key, value: asJson(parsed.body[key]) }, update: { value: asJson(parsed.body[key]) } }))); return NextResponse.json(results); }
+    if (path === "settings") {
+      const allowed = ["allowNegativeStock", "receiptPrefix", "maxRefundDays", "defaultLowStock", "storeName"];
+      const keys = allowed.filter((key) => key in parsed.body);
+      if (!keys.length) return apiErrorResponse("ไม่มีข้อมูลที่จะบันทึก", 400, "INVALID_INPUT");
+      const data = Object.fromEntries(keys.map((key) => [key, asJson(parsed.body[key])]));
+      const result = await mutateMaster("pos_settings", "create", null, data);
+      if (!result.ok) return result.response;
+      const rows = await prisma.posSetting.findMany({ where: { key: { in: keys } } });
+      return NextResponse.json(keys.map((key) => rows.find((row) => row.key === key)));
+    }
     return apiErrorResponse("ไม่พบ API", 404, "NOT_FOUND");
   } catch (error) { console.error("POS PATCH failed", error); return apiErrorResponse("แก้ไขข้อมูล POS ไม่สำเร็จ", 400, "UPDATE_FAILED"); }
 }
@@ -355,27 +381,8 @@ export async function DELETE(request: NextRequest, context: Context) {
   const path = (await context.params).path.join("/");
   try {
     if (path.startsWith("categories/")) {
-      const categoryId = path.split("/")[1];
-      const productCount = await prisma.posProduct.count({
-        where: { categoryId },
-      });
-      if (productCount > 0) {
-        return apiErrorResponse(
-          `ลบไม่ได้ มีสินค้าในหมวดนี้อยู่ ${productCount} รายการ — ย้ายหรือปิดใช้งานสินค้าก่อน`,
-          409,
-          "CATEGORY_IN_USE",
-        );
-      }
-      await prisma.posCategory.delete({ where: { id: categoryId } });
-      await recordAuditLog({
-        actor: {
-          employeeId: actor.employeeId,
-          authUserId: actor.authUserId,
-        },
-        action: "POS_CATEGORY_DELETED",
-        entityType: "POS_CATEGORY",
-        entityId: categoryId,
-      });
+      const result = await mutateMaster("pos_category", "delete", path.split("/")[1], {});
+      if (!result.ok) return result.response;
       return NextResponse.json({ ok: true });
     }
     if (path.startsWith("products/")) {
