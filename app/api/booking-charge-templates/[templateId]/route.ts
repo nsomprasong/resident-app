@@ -5,13 +5,12 @@ import {
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
 import {
   parseBookingChargeTemplateInput,
   serializeBookingChargeTemplate,
 } from "@/lib/bookings/charge-templates";
 import { prisma } from "@/lib/prisma";
+import { mutateMaster } from "@/lib/settings/cloudflare-master-mutation";
 
 type RouteContext = {
   params: Promise<{ templateId: string }>;
@@ -20,7 +19,6 @@ type RouteContext = {
 export async function PATCH(request: NextRequest, context: RouteContext) {
   try {
     const { templateId } = await context.params;
-    const currentUser = await getCurrentUser();
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -53,43 +51,16 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       );
     }
 
-    if (validated.data.name !== existing.name) {
-      const clash = await prisma.bookingChargeTemplate.findUnique({
-        where: { name: validated.data.name },
-        select: { id: true },
-      });
-      if (clash && clash.id !== existing.id) {
-        return validationErrorResponse("มีรายการชื่อนี้อยู่แล้ว", [
-          { path: "name", message: "Name already exists" },
-        ]);
-      }
-    }
-
-    const row = await prisma.bookingChargeTemplate.update({
-      where: { id: templateId },
-      data: {
-        name: validated.data.name,
-        type: validated.data.type,
-        defaultAmount: validated.data.defaultAmount,
-        isActive: validated.data.isActive,
-      },
+    const result = await mutateMaster("charge_template", "update", templateId, {
+      ...(parsed.body.name !== undefined ? { name: validated.data.name } : {}),
+      ...(parsed.body.type !== undefined ? { type: validated.data.type } : {}),
+      ...(parsed.body.defaultAmount !== undefined || parsed.body.amount !== undefined ? { defaultAmount: validated.data.defaultAmount } : {}),
+      ...(parsed.body.isActive !== undefined ? { isActive: validated.data.isActive } : {}),
     });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "BOOKING_CHARGE_TEMPLATE_UPDATED",
-      entityType: "BOOKING_CHARGE_TEMPLATE",
-      entityId: row.id,
-      metadata: {
-        name: row.name,
-        defaultAmount: Number(row.defaultAmount),
-      },
-    });
-
-    return NextResponse.json(serializeBookingChargeTemplate(row));
+    if (!result.ok) return result.response;
+    const saved = await prisma.bookingChargeTemplate.findUnique({ where: { id: result.id } });
+    if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+    return NextResponse.json(serializeBookingChargeTemplate(saved));
   } catch (error) {
     console.error("PATCH /api/booking-charge-templates/[id] failed", error);
     return apiErrorResponse(
@@ -103,31 +74,8 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
 export async function DELETE(_request: NextRequest, context: RouteContext) {
   try {
     const { templateId } = await context.params;
-    const currentUser = await getCurrentUser();
-    const existing = await prisma.bookingChargeTemplate.findUnique({
-      where: { id: templateId },
-      select: { id: true, name: true },
-    });
-    if (!existing) {
-      return apiErrorResponse("ไม่พบรายการค่าใช้จ่าย", 404, "NOT_FOUND");
-    }
-
-    await prisma.bookingChargeTemplate.update({
-      where: { id: templateId },
-      data: { isActive: false },
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "BOOKING_CHARGE_TEMPLATE_DEACTIVATED",
-      entityType: "BOOKING_CHARGE_TEMPLATE",
-      entityId: existing.id,
-      metadata: { name: existing.name },
-    });
-
+    const result = await mutateMaster("charge_template", "delete", templateId, {});
+    if (!result.ok) return result.response;
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("DELETE /api/booking-charge-templates/[id] failed", error);

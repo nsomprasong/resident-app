@@ -1,12 +1,10 @@
-import { Prisma } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
 import { prisma } from "@/lib/prisma";
+import { mutateMaster } from "@/lib/settings/cloudflare-master-mutation";
 import {
   foodSetInclude,
   parseFoodSetInput,
@@ -31,7 +29,6 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const currentUser = await getCurrentUser();
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -40,62 +37,12 @@ export async function POST(request: NextRequest) {
       return validationErrorResponse("กรุณาตรวจสอบข้อมูลชุดอาหาร", validated.issues);
     }
 
-    const { name, description, isActive, items } = validated.data;
-    if (!name || !items?.length) {
-      return validationErrorResponse("กรุณาตรวจสอบข้อมูลชุดอาหาร", [
-        { path: "body", message: "ข้อมูลไม่ครบ" },
-      ]);
-    }
-
-    const productIds = items.map((item) => item.productId);
-    const products = await prisma.product.findMany({
-      where: { id: { in: productIds }, isActive: true },
-      select: { id: true },
-    });
-    if (products.length !== productIds.length) {
-      return validationErrorResponse("พบสินค้าที่ไม่พร้อมใช้", [
-        { path: "items", message: "สินค้าบางรายการไม่พบหรือปิดขาย" },
-      ]);
-    }
-
-    const foodSet = await prisma.foodSet.create({
-      data: {
-        name,
-        description: description ?? null,
-        isActive: isActive ?? true,
-        items: {
-          create: items.map((item) => ({
-            productId: item.productId,
-            quantity: item.quantity,
-            sortOrder: item.sortOrder ?? 0,
-            requireOptions: item.requireOptions ?? false,
-          })),
-        },
-      },
-      include: foodSetInclude,
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "FOOD_SET_CREATED",
-      entityType: "FOOD_SET",
-      entityId: foodSet.id,
-      metadata: { name: foodSet.name, itemCount: items.length },
-    });
-
-    return NextResponse.json(serializeFoodSet(foodSet), { status: 201 });
+    const result = await mutateMaster("food_set", "create", null, validated.data);
+    if (!result.ok) return result.response;
+    const saved = await prisma.foodSet.findUnique({ where: { id: result.id }, include: foodSetInclude });
+    if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+    return NextResponse.json(serializeFoodSet(saved), { status: 201 });
   } catch (error) {
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      return validationErrorResponse("ชื่อชุดอาหารนี้มีอยู่แล้ว", [
-        { path: "name", message: "ชื่อซ้ำ" },
-      ]);
-    }
     console.error("POST /api/food-sets failed", error);
     return apiErrorResponse("สร้างชุดอาหารไม่สำเร็จ", 500, "INTERNAL_ERROR");
   }

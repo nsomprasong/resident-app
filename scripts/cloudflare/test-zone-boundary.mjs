@@ -55,6 +55,7 @@ try {
   await db.exec(readFileSync(new URL("housekeeping-inspection-boundary.sql", import.meta.url), "utf8"));
   await db.exec(readFileSync(new URL("master-resources-boundary.sql", import.meta.url), "utf8"));
   await db.exec(readFileSync(new URL("master-catalog-boundary.sql", import.meta.url), "utf8"));
+  await db.exec(readFileSync(new URL("master-templates-channels-boundary.sql", import.meta.url), "utf8"));
   assert.equal((await db.query("SELECT has_schema_privilege('resident_zone_executor','auth','USAGE') AS allowed")).rows[0].allowed, false);
   proof("executor remains unable to access auth schema");
   await db.query("INSERT INTO public.roles(id,code,display_name,is_active,updated_at) VALUES ($1,'MANAGER_TEST','Manager test',true,now()),($2,'VIEWER_TEST','Viewer test',true,now()),($3,'INACTIVE_TEST','Inactive test',false,now())", [ids.manager, ids.viewer, ids.inactiveRole]);
@@ -1376,6 +1377,62 @@ try {
     const priv=(await db.query("SELECT rolcanlogin,rolbypassrls,has_schema_privilege(rolname,'resident_ops','CREATE') AS schema_create,has_any_column_privilege('authenticated',$2,'INSERT,UPDATE') AS auth_write,has_table_privilege('authenticated',$2,'DELETE') AS auth_delete FROM pg_roles WHERE rolname=$1",[actor,table])).rows[0];
     assert.deepEqual(priv,{rolcanlogin:false,rolbypassrls:false,schema_create:false,auth_write:false,auth_delete:false});
     await deny(`master ${entity} executor cannot update employees`,actor,claims(auth.manager),"UPDATE public.employees SET is_active=false",[]);
+    proof(`master ${entity} role is isolated`);
+  }
+  for(const code of ["booking.write","payment_channel.manage"]){
+    await db.query("INSERT INTO public.permissions(id,code,updated_at) VALUES($1,$2,now()) ON CONFLICT(code) DO NOTHING",[randomUUID(),code]);
+    await db.query("INSERT INTO public.role_permissions(role_id,permission_id) SELECT $1,id FROM public.permissions WHERE code=$2 ON CONFLICT DO NOTHING",[ids.manager,code]);
+  }
+  const foodLine={productId:newProduct.id,quantity:2,sortOrder:1,requireOptions:true};
+  await masterDeny("food_set",null,"create",{name:"Master set",items:[foodLine]},"42501",auth.noRole);
+  await masterDeny("food_set",null,"create",{name:"Master duplicate",items:[foodLine,foodLine]});
+  await masterDeny("food_set",null,"create",{name:"Master bad",items:[{...foodLine,quantity:0}]});
+  const masterSet=await masterCall("food_set",null,"create",{name:"Master set",items:[foodLine]});
+  assert.equal((await masterCall("food_set",masterSet.id,"update",{items:[foodLine]})).changed,false);
+  const origItem=(await db.query("SELECT id,quantity,require_options FROM public.food_set_items WHERE food_set_id=$1",[masterSet.id])).rows[0];
+  assert.equal(origItem.quantity,2);assert.equal(origItem.require_options,true);
+  await db.exec("ALTER TABLE public.audit_logs ADD CONSTRAINT test_food_set_audit_failure CHECK(action<>'FOOD_SET_UPDATED') NOT VALID");
+  await masterDeny("food_set",masterSet.id,"update",{items:[{...foodLine,quantity:3}]},"23514");
+  assert.deepEqual((await db.query("SELECT id,quantity,require_options FROM public.food_set_items WHERE food_set_id=$1",[masterSet.id])).rows,[origItem]);
+  await db.exec("ALTER TABLE public.audit_logs DROP CONSTRAINT test_food_set_audit_failure");
+  await masterCall("food_set",masterSet.id,"update",{items:[{...foodLine,quantity:3}]});
+  assert.equal((await db.query("SELECT quantity FROM public.food_set_items WHERE food_set_id=$1",[masterSet.id])).rows[0].quantity,3);
+  const sourceGroup=randomUUID(),sourceSet=randomUUID();
+  await db.query("INSERT INTO public.tour_groups(id,name,contact_name,phone,updated_at) VALUES($1,'Master source group','Fixture','0000000000',now())",[sourceGroup]);
+  await db.query("INSERT INTO public.tour_group_food_sets(id,tour_group_id,source_food_set_id,name,updated_at) VALUES($1,$2,$3,'Master source copy',now())",[sourceSet,sourceGroup,masterSet.id]);
+  await db.query("INSERT INTO public.tour_group_food_set_items(id,tour_group_food_set_id,product_id,quantity,is_extra,updated_at) VALUES($1,$2,$3,5,true,now())",[randomUUID(),sourceSet,newProduct.id]);
+  await masterCall("food_set",masterSet.id,"delete",{});
+  assert.equal((await db.query("SELECT source_food_set_id FROM public.tour_group_food_sets WHERE id=$1",[sourceSet])).rows[0].source_food_set_id,null);
+  assert.deepEqual((await db.query("SELECT quantity,is_extra FROM public.tour_group_food_set_items WHERE tour_group_food_set_id=$1",[sourceSet])).rows,[{quantity:5,is_extra:true}]);
+  proof("master food set replacement atomic, replay no-op, delete preserves group copy");
+  const channelData={name:"Master payment channel",method:"CASH"};
+  await masterDeny("payment_channel",null,"create",channelData,"42501",auth.noRole);
+  await masterDeny("payment_channel",null,"create",{...channelData,method:"INVALID"});
+  const masterChannel=await masterCall("payment_channel",null,"create",channelData);
+  assert.equal((await masterCall("payment_channel",null,"create",channelData)).changed,false);
+  const linkedMasterPayment=randomUUID();
+  await db.query("INSERT INTO public.payments(id,booking_id,amount,method,status,channel_id,updated_at) VALUES($1,$2,11.25,'CASH','PAID',$3,now())",[linkedMasterPayment,qrInvoice.booking,masterChannel.id]);
+  await masterCall("payment_channel",masterChannel.id,"update",{isActive:false});
+  assert.equal((await db.query("SELECT count(*)::int n FROM public.audit_logs WHERE action='PAYMENT_CHANNEL_DEACTIVATE_WITH_PAYMENTS' AND entity_id=$1",[masterChannel.id])).rows[0].n,1);
+  assert.deepEqual((await db.query("SELECT amount,method,channel_id FROM public.payments WHERE id=$1",[linkedMasterPayment])).rows,[{amount:"11.25",method:"CASH",channel_id:masterChannel.id}]);
+  const reactivatedChannel=await masterCall("payment_channel",null,"create",{...channelData,method:"TRANSFER"});
+  assert.equal(reactivatedChannel.id,masterChannel.id);
+  assert.deepEqual((await db.query("SELECT method,is_active FROM public.payment_channels WHERE id=$1",[masterChannel.id])).rows,[{method:"TRANSFER",is_active:true}]);
+  proof("master channel exact-name upsert reactivates same record");
+  const chargeData={name:"Master charge template",type:"OTHER",defaultAmount:50.25,isActive:true};
+  await masterDeny("charge_template",null,"create",chargeData,"42501",auth.noRole);
+  await masterDeny("charge_template",null,"create",{...chargeData,defaultAmount:50.251});
+  const masterCharge=await masterCall("charge_template",null,"create",chargeData);
+  assert.equal((await masterCall("charge_template",null,"create",chargeData)).changed,false);
+  await masterCall("charge_template",masterCharge.id,"update",{defaultAmount:75.25});
+  await masterCall("charge_template",masterCharge.id,"delete",{});
+  assert.deepEqual((await db.query("SELECT default_amount,is_active,sort_order FROM public.booking_charge_templates WHERE id=$1",[masterCharge.id])).rows,[{default_amount:"75.25",is_active:false,sort_order:100}]);
+  proof("master charge template exact cents, no-op retry and soft delete");
+  for(const [entity,table] of [["food_set","food_sets"],["payment_channel","payment_channels"],["charge_template","booking_charge_templates"]]){
+    const actor="resident_master_"+entity+"_executor";
+    const priv=(await db.query("SELECT rolcanlogin,rolbypassrls,has_schema_privilege(rolname,'resident_ops','CREATE') AS schema_create,has_any_column_privilege('authenticated',$2,'INSERT,UPDATE') AS auth_write,has_table_privilege('authenticated',$2,'DELETE') AS auth_delete FROM pg_roles WHERE rolname=$1",[actor,table])).rows[0];
+    assert.deepEqual(priv,{rolcanlogin:false,rolbypassrls:false,schema_create:false,auth_write:false,auth_delete:false});
+    await deny(`master ${entity} executor cannot update payments`,actor,claims(auth.manager),"UPDATE public.payments SET amount=0",[]);
     proof(`master ${entity} role is isolated`);
   }
   console.log(`${passed} checks passed against isolated PostgreSQL-compatible database`);

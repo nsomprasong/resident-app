@@ -1,12 +1,10 @@
-import { Prisma } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
 import { prisma } from "@/lib/prisma";
+import { mutateMaster } from "@/lib/settings/cloudflare-master-mutation";
 import {
   isPaymentChannelUuid,
   parsePaymentChannelInput,
@@ -29,7 +27,6 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       return apiErrorResponse("ไม่พบช่องทางรับชำระ", 404, "NOT_FOUND");
     }
 
-    const currentUser = await getCurrentUser();
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -41,65 +38,12 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       );
     }
 
-    const existing = await prisma.paymentChannel.findUnique({
-      where: { id: channelId },
-      include: channelInclude,
-    });
-    if (!existing) {
-      return apiErrorResponse("ไม่พบช่องทางรับชำระ", 404, "NOT_FOUND");
-    }
-
-    if (
-      validated.data.isActive === false &&
-      existing._count.payments > 0
-    ) {
-      await recordAuditLog({
-        actor: {
-          employeeId: currentUser?.employee?.id,
-          authUserId: currentUser?.user.id,
-        },
-        action: "PAYMENT_CHANNEL_DEACTIVATE_WITH_PAYMENTS",
-        entityType: "PAYMENT_CHANNEL",
-        entityId: existing.id,
-        metadata: {
-          name: existing.name,
-          paymentCount: existing._count.payments,
-        },
-      });
-    }
-
-    const channel = await prisma.paymentChannel.update({
-      where: { id: channelId },
-      data: validated.data,
-      include: channelInclude,
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "PAYMENT_CHANNEL_UPDATED",
-      entityType: "PAYMENT_CHANNEL",
-      entityId: channel.id,
-      metadata: {
-        name: channel.name,
-        method: channel.method,
-        isActive: channel.isActive,
-        paymentCount: channel._count.payments,
-      },
-    });
-
-    return NextResponse.json(serializePaymentChannelMaster(channel));
+    const result = await mutateMaster("payment_channel", "update", channelId, validated.data);
+    if (!result.ok) return result.response;
+    const saved = await prisma.paymentChannel.findUnique({ where: { id: result.id }, include: channelInclude });
+    if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+    return NextResponse.json(serializePaymentChannelMaster(saved));
   } catch (error) {
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      return validationErrorResponse("ชื่อช่องทางนี้มีอยู่แล้ว", [
-        { path: "name", message: "ชื่อซ้ำ" },
-      ]);
-    }
     console.error("PATCH /api/payment-channels/[channelId] failed", error);
     return apiErrorResponse(
       "อัปเดตช่องทางรับชำระไม่สำเร็จ",
