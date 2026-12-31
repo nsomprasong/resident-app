@@ -3,7 +3,7 @@
 import Image from "next/image";
 import { DoorOpen, Save, Trash2, UsersRound } from "lucide-react";
 import { useParams, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import BackButton from "@/components/ui/BackButton";
 import { useBasketList } from "@/hooks/useBasketList";
@@ -26,6 +26,8 @@ export default function BasketPage() {
   const total = basketList.reduce((sum, item) => sum + item.price, 0);
 
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const attemptRef = useRef<{ body: string; id: string } | null>(null);
   const [error, setError] = useState("");
   const [booking, setBooking] = useState<BookingInfo | null>(null);
   /** null = group bill; room id = charge to that room */
@@ -61,6 +63,7 @@ export default function BasketPage() {
   }, [bookingId]);
 
   const confirm = async () => {
+    if (savingRef.current) return;
     if (!basketList.length) return;
     if (booking?.mode === "group" && chargeRoomId === undefined) {
       setError("กรุณาเลือกห้องหรือบิลกรุ๊ป");
@@ -75,13 +78,11 @@ export default function BasketPage() {
       return;
     }
 
+    savingRef.current = true;
     setSaving(true);
     setError("");
     try {
-      const response = await fetch("/api/orders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const payload = {
           bookingId,
           roomId: chargeRoomId,
           items: basketList.map((item) => ({
@@ -89,10 +90,17 @@ export default function BasketPage() {
             note: item.reason,
             isExtra: true,
           })),
-        }),
+        };
+      const body = JSON.stringify(payload);
+      if (attemptRef.current?.body !== body) attemptRef.current = { body, id: crypto.randomUUID() };
+      const response = await fetch("/api/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, requestId: attemptRef.current.id }),
       });
       const data = (await response.json()) as { message?: string };
       if (!response.ok) throw new Error(data.message);
+      attemptRef.current = null;
       setBasketList([]);
       router.push("/foodOrder");
     } catch (reason) {
@@ -100,6 +108,7 @@ export default function BasketPage() {
         reason instanceof Error ? reason.message : "บันทึกออเดอร์ไม่สำเร็จ",
       );
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };

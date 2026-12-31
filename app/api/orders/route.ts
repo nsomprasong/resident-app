@@ -1,12 +1,13 @@
 import { OrderStatus } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
+  isRecord,
   readJsonObject,
   validationErrorResponse,
   type ValidationIssue,
 } from "@/lib/api/validation";
-import { getCurrentUser } from "@/lib/auth/current-user";
-import { recordAuditLog } from "@/lib/audit/audit-log";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { createClient } from "@/lib/supabase/server";
 import { kitchenVisibleStatuses } from "@/lib/orders/kitchen-workflow";
 import { prisma } from "@/lib/prisma";
 import { NextRequest, NextResponse } from "next/server";
@@ -99,7 +100,11 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("order.write");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized" || authorization.currentUser.employee?.mustResetPassword) {
+      return apiErrorResponse("ไม่มีสิทธิ์สั่งอาหาร", 403, "FORBIDDEN");
+    }
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -226,169 +231,38 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const booking = await prisma.booking.findUnique({
-      where: { id: bookingId },
-      include: { rooms: true },
+    const roomId = parsed.body.roomId;
+    const requestId = parsed.body.requestId;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuid.test(bookingId) || (roomId != null && (typeof roomId !== "string" || !uuid.test(roomId.trim()))) ||
+      (requestId !== undefined && (typeof requestId !== "string" || !uuid.test(requestId)))) {
+      return apiErrorResponse("ข้อมูลการจอง ห้อง หรือรหัสคำขอไม่ถูกต้อง", 400, "INVALID_INPUT");
+    }
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_create_booking_order", {
+      p_booking_id: bookingId,
+      p_room_id: typeof roomId === "string" ? roomId.trim() : null,
+      p_note: typeof parsed.body.note === "string" ? parsed.body.note.trim() : null,
+      p_items: items,
+      p_request_id: requestId ?? null,
     });
-    if (
-      !booking ||
-      booking.status === "CANCELLED" ||
-      booking.status === "CHECKED_OUT"
-    ) {
-      return NextResponse.json(
-        { message: "ไม่พบลูกค้าที่กำลังเข้าพัก" },
-        { status: 404 },
-      );
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์สั่งอาหาร", 403, "FORBIDDEN");
+    if (error?.code === "P0002") return apiErrorResponse("ไม่พบลูกค้าที่กำลังเข้าพัก", 404, "BOOKING_CLOSED");
+    if (error?.code === "22023" || error?.code === "22P02" || error?.code === "22003") {
+      const messages: Record<string, string> = {
+        ROOM_NOT_IN_BOOKING: "ห้องที่เลือกไม่อยู่ในการจองนี้",
+        CUSTOM_GROUP_ONLY: "เมนูพิเศษใช้ได้เฉพาะการจองแบบกลุ่ม",
+        PRODUCT_UNAVAILABLE: "มีสินค้าที่ไม่พบหรือหยุดจำหน่าย",
+        REQUEST_CONFLICT: "รหัสคำขอนี้ถูกใช้แล้ว กรุณาตรวจสอบออเดอร์ก่อนส่งใหม่",
+      };
+      return apiErrorResponse(messages[error.message] ?? "ข้อมูลรายการอาหารไม่ถูกต้อง", error.message === "REQUEST_CONFLICT" ? 409 : 400, messages[error.message] ? error.message : "INVALID_INPUT");
     }
-
-    const isGroup = Boolean(booking.tourGroupId);
-    const roomIdValue = parsed.body.roomId;
-    let targetRoomId: string | null = null;
-
-    if (roomIdValue !== undefined && roomIdValue !== null) {
-      if (typeof roomIdValue !== "string" || !roomIdValue.trim()) {
-        return validationErrorResponse("ข้อมูลห้องไม่ถูกต้อง", [
-          { path: "roomId", message: "Room id must be a string or null" },
-        ]);
-      }
-      const requestedRoomId = roomIdValue.trim();
-      if (!booking.rooms.some((item) => item.roomId === requestedRoomId)) {
-        return apiErrorResponse(
-          "ห้องที่เลือกไม่อยู่ในการจองนี้",
-          400,
-          "ROOM_NOT_IN_BOOKING",
-        );
-      }
-      targetRoomId = requestedRoomId;
-    } else if (!isGroup) {
-      targetRoomId = booking.rooms[0]?.roomId ?? null;
+    if (error || !isRecord(data) || typeof data.id !== "string" || typeof data.number !== "string" ||
+      data.status !== "PENDING" || (data.roomId !== null && typeof data.roomId !== "string")) {
+      console.error("Order creation RPC failed", error?.code);
+      return apiErrorResponse("ไม่สามารถยืนยันการบันทึกออเดอร์ กรุณาตรวจสอบรายการหรือส่งคำขอเดิมอีกครั้ง", 500, "INTERNAL_ERROR");
     }
-    // group + roomId null/undefined => charge to group bill (roomId stays null)
-
-    if (!isGroup && items.some((item) => !item.productId)) {
-      return validationErrorResponse("เมนูพิเศษใช้ได้เฉพาะการจองแบบกลุ่ม", [
-        { path: "items", message: "Custom dishes require a group booking" },
-      ]);
-    }
-
-    const productIds = [
-      ...new Set(
-        items
-          .map((item) => item.productId)
-          .filter((id): id is string => Boolean(id)),
-      ),
-    ];
-    const products = productIds.length
-      ? await prisma.product.findMany({
-          where: { id: { in: productIds }, isActive: true },
-        })
-      : [];
-    if (products.length !== productIds.length) {
-      return NextResponse.json(
-        { message: "มีสินค้าที่ไม่พบหรือหยุดจำหน่าย" },
-        { status: 400 },
-      );
-    }
-
-    const grouped = new Map<
-      string,
-      {
-        productId: string | null;
-        customName: string | null;
-        customUnitPrice: number | null;
-        note?: string;
-        quantity: number;
-        isExtra: boolean;
-      }
-    >();
-    for (const item of items) {
-      const isExtra = isGroup ? item.isExtra : true;
-      const key = item.productId
-        ? `${item.productId}:${item.note ?? ""}:${isExtra ? "1" : "0"}`
-        : `custom:${item.customName}:${item.customUnitPrice}:${item.note ?? ""}:${isExtra ? "1" : "0"}`;
-      const current = grouped.get(key);
-      grouped.set(
-        key,
-        current
-          ? { ...current, quantity: current.quantity + item.quantity }
-          : {
-              productId: item.productId,
-              customName: item.customName,
-              customUnitPrice: item.customUnitPrice,
-              note: item.note,
-              quantity: item.quantity,
-              isExtra,
-            },
-      );
-    }
-
-    const productMap = new Map(
-      products.map((product) => [product.id, product]),
-    );
-    const orderNoteParts = [
-      isGroup
-        ? targetRoomId
-          ? "สั่งแยกห้อง"
-          : "สั่งลงบิลกรุ๊ป"
-        : "สั่งอาหารรูมเซอร์วิส",
-    ];
-    const clientNote =
-      typeof parsed.body.note === "string" ? parsed.body.note.trim() : "";
-    if (clientNote) {
-      orderNoteParts.push(clientNote);
-    }
-    const orderNote = orderNoteParts.join(" · ");
-
-    const order = await prisma.order.create({
-      data: {
-        number: `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-        status: OrderStatus.PENDING,
-        roomId: targetRoomId,
-        bookingId: booking.id,
-        note: orderNote,
-        items: {
-          create: [...grouped.values()].map((item) =>
-            item.productId
-              ? {
-                  productId: item.productId,
-                  customName: null,
-                  quantity: item.quantity,
-                  unitPrice: productMap.get(item.productId)!.price,
-                  note: item.note,
-                  isExtra: item.isExtra,
-                }
-              : {
-                  productId: null,
-                  customName: item.customName,
-                  quantity: item.quantity,
-                  unitPrice: item.customUnitPrice ?? 0,
-                  note: item.note,
-                  isExtra: item.isExtra,
-                },
-          ),
-        },
-      },
-      select: { id: true, number: true, status: true, roomId: true },
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "ORDER_CREATED",
-      entityType: "ORDER",
-      entityId: order.id,
-      metadata: {
-        bookingId,
-        status: order.status,
-        roomId: order.roomId,
-        chargeTo: order.roomId ? "room" : "group",
-        itemCount: [...grouped.values()].length,
-      },
-    });
-
-    return NextResponse.json(order, { status: 201 });
+    return NextResponse.json(data, { status: 201 });
   } catch (error) {
     console.error("POST /api/orders failed", error);
     return apiErrorResponse(

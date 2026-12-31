@@ -8,7 +8,7 @@ import {
   UtensilsCrossed,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import BookingFoodSelect, {
   foodItemsMissingRequiredOptions,
@@ -48,6 +48,8 @@ export default function AddBookingFoodDialog({
   const isGroup = mode === "group";
   const [items, setItems] = useState<BookingFoodItem[]>([]);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const attemptRef = useRef<{ body: string; id: string } | null>(null);
   const [savingSet, setSavingSet] = useState(false);
   const [error, setError] = useState("");
   /** null = group bill; room id = charge to that room */
@@ -209,6 +211,7 @@ export default function AddBookingFoodDialog({
   };
 
   const submit = async () => {
+    if (savingRef.current) return;
     if (!items.length) return;
     if (
       isGroup &&
@@ -219,6 +222,7 @@ export default function AddBookingFoodDialog({
       return;
     }
 
+    savingRef.current = true;
     setSaving(true);
     setError("");
     try {
@@ -246,10 +250,7 @@ export default function AddBookingFoodDialog({
         await persistGroupCustomization();
       }
 
-      const response = await fetch("/api/orders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const payload = {
           bookingId,
           roomId: isGroup ? chargeRoomId : chargeRoomId,
           note:
@@ -270,10 +271,17 @@ export default function AddBookingFoodDialog({
                   ...(item.note?.trim() ? { note: item.note.trim() } : {}),
                 },
           ),
-        }),
+        };
+      const body = JSON.stringify(payload);
+      if (attemptRef.current?.body !== body) attemptRef.current = { body, id: crypto.randomUUID() };
+      const response = await fetch("/api/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, requestId: attemptRef.current.id }),
       });
       const data = (await response.json()) as { message?: string };
       if (!response.ok) throw new Error(data.message);
+      attemptRef.current = null;
       setItems([]);
       setOpen(false);
       onAdded();
@@ -282,6 +290,7 @@ export default function AddBookingFoodDialog({
         reason instanceof Error ? reason.message : "เพิ่มรายการอาหารไม่สำเร็จ",
       );
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
