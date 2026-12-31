@@ -1,4 +1,4 @@
-import { Prisma, RaftStatus } from "@/generated/prisma/client";
+import { RaftStatus } from "@/generated/prisma/client";
 import {
   activeBookingConflictStatuses,
   bookingNightOverlapWhere,
@@ -8,8 +8,7 @@ import {
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { mutateMaster } from "@/lib/settings/cloudflare-master-mutation";
 import { prisma } from "@/lib/prisma";
 import { parseRaftInput, serializeRaftMaster } from "@/lib/settings/rafts";
 import { NextRequest, NextResponse } from "next/server";
@@ -71,7 +70,6 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const currentUser = await getCurrentUser();
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -79,50 +77,12 @@ export async function POST(request: NextRequest) {
     if (!validated.ok) {
       return validationErrorResponse("กรุณาตรวจสอบข้อมูลแพ", validated.issues);
     }
-
-    const { number, name, capacity, basePrice, status } = validated.data;
-    if (
-      number === undefined ||
-      name === undefined ||
-      capacity === undefined ||
-      basePrice === undefined
-    ) {
-      return validationErrorResponse("กรุณาตรวจสอบข้อมูลแพ", [
-        { path: "body", message: "ข้อมูลไม่ครบ" },
-      ]);
-    }
-
-    const raft = await prisma.raft.create({
-      data: {
-        number,
-        name,
-        capacity,
-        basePrice,
-        status: status ?? RaftStatus.AVAILABLE,
-      },
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "RAFT_CREATED",
-      entityType: "RAFT",
-      entityId: raft.id,
-      metadata: { number: raft.number, status: raft.status },
-    });
-
-    return NextResponse.json(serializeRaftMaster(raft), { status: 201 });
+    const result = await mutateMaster("raft", "create", null, validated.data);
+    if (!result.ok) return result.response;
+    const saved = await prisma.raft.findUnique({ where: { id: result.id } });
+    if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+    return NextResponse.json(serializeRaftMaster(saved), { status: result.created ? 201 : 200 });
   } catch (error) {
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      return validationErrorResponse("หมายเลขแพนี้มีอยู่แล้ว", [
-        { path: "number", message: "หมายเลขซ้ำ" },
-      ]);
-    }
     console.error("POST /api/rafts failed", error);
     return apiErrorResponse("เพิ่มแพไม่สำเร็จ", 500, "INTERNAL_ERROR");
   }

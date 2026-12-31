@@ -1,11 +1,9 @@
-import { Prisma } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { mutateMaster } from "@/lib/settings/cloudflare-master-mutation";
 import { prisma } from "@/lib/prisma";
 import {
   isInspectionCatalogUuid,
@@ -25,7 +23,6 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       return apiErrorResponse("ไม่พบรายการตรวจ", 404, "NOT_FOUND");
     }
 
-    const currentUser = await getCurrentUser();
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -36,45 +33,13 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         validated.issues,
       );
     }
-
-    const existing = await prisma.inspectionCatalog.findUnique({
-      where: { id: catalogId },
-    });
-    if (!existing) {
-      return apiErrorResponse("ไม่พบรายการตรวจ", 404, "NOT_FOUND");
-    }
-
-    const item = await prisma.inspectionCatalog.update({
-      where: { id: catalogId },
-      data: validated.data,
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "INSPECTION_CATALOG_UPDATED",
-      entityType: "INSPECTION_CATALOG",
-      entityId: item.id,
-      metadata: {
-        name: item.name,
-        type: item.type,
-        isActive: item.isActive,
-      },
-    });
-
-    return NextResponse.json(serializeInspectionCatalogMaster(item));
+    const result = await mutateMaster("inspection_catalog", "update", catalogId, validated.data);
+    if (!result.ok) return result.response;
+    const saved = await prisma.inspectionCatalog.findUnique({ where: { id: result.id } });
+    if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+    return NextResponse.json(serializeInspectionCatalogMaster(saved));
   } catch (error) {
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      return validationErrorResponse("ชื่อรายการตรวจนี้มีอยู่แล้ว", [
-        { path: "name", message: "ชื่อซ้ำ" },
-      ]);
-    }
-    console.error("PATCH /api/inspection-catalog/[catalogId] failed", error);
-    return apiErrorResponse("อัปเดตรายการตรวจไม่สำเร็จ", 500, "INTERNAL_ERROR");
+    console.error("PATCH /api/inspection-catalog/catalogId failed", error);
+    return apiErrorResponse("อัปเดตราคากลางไม่สำเร็จ", 500, "INTERNAL_ERROR");
   }
 }

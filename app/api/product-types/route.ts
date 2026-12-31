@@ -1,11 +1,9 @@
-import { Prisma } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { mutateMaster } from "@/lib/settings/cloudflare-master-mutation";
 import { prisma } from "@/lib/prisma";
 import {
   parseProductTypeInput,
@@ -34,7 +32,6 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const currentUser = await getCurrentUser();
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -45,59 +42,12 @@ export async function POST(request: NextRequest) {
         validated.issues,
       );
     }
-
-    const existing = await prisma.productType.findFirst({
-      where: { name: { equals: validated.name, mode: "insensitive" } },
-    });
-    if (existing) {
-      if (!existing.isActive) {
-        const reactivated = await prisma.productType.update({
-          where: { id: existing.id },
-          data: { isActive: true, name: validated.name },
-        });
-        return NextResponse.json(serializeProductType(reactivated), {
-          status: 200,
-        });
-      }
-      return NextResponse.json(serializeProductType(existing), { status: 200 });
-    }
-
-    const requiresFoodCategory =
-      validated.name === "อาหาร" ||
-      validated.name.toLowerCase().includes("อาหาร");
-
-    const type = await prisma.productType.create({
-      data: {
-        name: validated.name,
-        requiresFoodCategory,
-        isActive: true,
-      },
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "PRODUCT_TYPE_CREATED",
-      entityType: "PRODUCT_TYPE",
-      entityId: type.id,
-      metadata: {
-        name: type.name,
-        requiresFoodCategory: type.requiresFoodCategory,
-      },
-    });
-
-    return NextResponse.json(serializeProductType(type), { status: 201 });
+    const result = await mutateMaster("product_type", "create", null, { name: validated.name });
+    if (!result.ok) return result.response;
+    const saved = await prisma.productType.findUnique({ where: { id: result.id } });
+    if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+    return NextResponse.json(serializeProductType(saved), { status: result.created ? 201 : 200 });
   } catch (error) {
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      return validationErrorResponse("ประเภทสินค้านี้มีอยู่แล้ว", [
-        { path: "name", message: "ชื่อซ้ำ" },
-      ]);
-    }
     console.error("POST /api/product-types failed", error);
     return apiErrorResponse("เพิ่มประเภทสินค้าไม่สำเร็จ", 500, "INTERNAL_ERROR");
   }

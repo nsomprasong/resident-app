@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { Prisma } from "@/generated/prisma/client";
 import {
   activeBookingConflictStatuses,
   bookingNightOverlapWhere,
@@ -11,14 +10,12 @@ import {
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { mutateMaster } from "@/lib/settings/cloudflare-master-mutation";
 import { prisma } from "@/lib/prisma";
 import { sortRoomsByZoneAndNumber } from "@/lib/bookings/room-sort";
 import {
   parseRoomInput,
   serializeRoomMaster,
-  validateRoomRelationIds,
 } from "@/lib/settings/rooms";
 
 const roomMasterInclude = {
@@ -113,7 +110,6 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const currentUser = await getCurrentUser();
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -121,65 +117,12 @@ export async function POST(request: NextRequest) {
     if (!validated.ok) {
       return validationErrorResponse("กรุณาตรวจสอบข้อมูลห้อง", validated.issues);
     }
-
-    const { number, zoneId, roomTypeId, floor, status } = validated.data;
-    if (
-      number === undefined ||
-      zoneId === undefined ||
-      roomTypeId === undefined
-    ) {
-      return validationErrorResponse("กรุณาตรวจสอบข้อมูลห้อง", [
-        { path: "body", message: "ข้อมูลไม่ครบ" },
-      ]);
-    }
-
-    const relationIssues = await validateRoomRelationIds(
-      zoneId,
-      roomTypeId,
-      prisma,
-    );
-    if (relationIssues.length) {
-      return validationErrorResponse(
-        "ความสัมพันธ์ข้อมูลไม่ถูกต้อง",
-        relationIssues,
-      );
-    }
-
-    const room = await prisma.room.create({
-      data: {
-        number,
-        zoneId,
-        roomTypeId,
-        floor: floor ?? null,
-        status: status ?? "AVAILABLE",
-      },
-      include: roomMasterInclude,
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "ROOM_CREATED",
-      entityType: "ROOM",
-      entityId: room.id,
-      metadata: {
-        number: room.number,
-        status: room.status,
-      },
-    });
-
-    return NextResponse.json(serializeRoomMaster(room), { status: 201 });
+    const result = await mutateMaster("room", "create", null, validated.data);
+    if (!result.ok) return result.response;
+    const saved = await prisma.room.findUnique({ where: { id: result.id }, include: roomMasterInclude });
+    if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+    return NextResponse.json(serializeRoomMaster(saved), { status: result.created ? 201 : 200 });
   } catch (error) {
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      return validationErrorResponse("เลขห้องนี้มีอยู่แล้ว", [
-        { path: "number", message: "เลขห้องซ้ำ" },
-      ]);
-    }
     console.error("POST /api/rooms failed", error);
     return apiErrorResponse("เพิ่มห้องไม่สำเร็จ", 500, "INTERNAL_ERROR");
   }

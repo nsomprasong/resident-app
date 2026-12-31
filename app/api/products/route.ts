@@ -3,8 +3,7 @@ import {
   readJsonObject,
   validationErrorResponse,
 } from "@/lib/api/validation";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { mutateMaster } from "@/lib/settings/cloudflare-master-mutation";
 import { prisma } from "@/lib/prisma";
 import { parseProductInput, serializeProductMaster } from "@/lib/settings/products";
 import { NextRequest, NextResponse } from "next/server";
@@ -82,7 +81,6 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const currentUser = await getCurrentUser();
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -90,72 +88,11 @@ export async function POST(request: NextRequest) {
     if (!validated.ok) {
       return validationErrorResponse("กรุณาตรวจสอบข้อมูลสินค้า", validated.issues);
     }
-
-    const { name, description, price, typeId, categoryId, isMinibar, imageUrl } =
-      validated.data;
-    if (name === undefined || price === undefined || typeId === undefined) {
-      return validationErrorResponse("กรุณาตรวจสอบข้อมูลสินค้า", [
-        { path: "body", message: "ข้อมูลไม่ครบ" },
-      ]);
-    }
-
-    const productType = await prisma.productType.findFirst({
-      where: { id: typeId, isActive: true },
-    });
-    if (!productType) {
-      return validationErrorResponse("ประเภทสินค้าไม่ถูกต้อง", [
-        { path: "typeId", message: "ไม่พบประเภทสินค้า" },
-      ]);
-    }
-
-    let nextCategoryId: string | null = null;
-    if (productType.requiresFoodCategory) {
-      if (!categoryId) {
-        return validationErrorResponse("กรุณาเลือกหมวดอาหาร", [
-          { path: "categoryId", message: "กรุณาเลือกหมวดอาหาร" },
-        ]);
-      }
-      const category = await prisma.foodCategory.findFirst({
-        where: { id: categoryId, isActive: true },
-      });
-      if (!category) {
-        return validationErrorResponse("หมวดอาหารไม่ถูกต้อง", [
-          { path: "categoryId", message: "ไม่พบหมวดอาหาร" },
-        ]);
-      }
-      nextCategoryId = categoryId;
-    }
-
-    const product = await prisma.product.create({
-      data: {
-        name,
-        description: description ?? null,
-        price,
-        typeId,
-        categoryId: nextCategoryId,
-        isMinibar: isMinibar ?? false,
-        imageUrl: imageUrl ?? null,
-        isActive: true,
-      },
-      include: productInclude,
-    });
-
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "PRODUCT_CREATED",
-      entityType: "PRODUCT",
-      entityId: product.id,
-      metadata: {
-        name: product.name,
-        typeId: product.typeId,
-        isMinibar: product.isMinibar,
-      },
-    });
-
-    return NextResponse.json(serializeProductMaster(product), { status: 201 });
+    const result = await mutateMaster("product", "create", null, validated.data);
+    if (!result.ok) return result.response;
+    const saved = await prisma.product.findUnique({ where: { id: result.id }, include: productInclude });
+    if (!saved) return apiErrorResponse("บันทึกแล้วแต่ไม่สามารถโหลดข้อมูล กรุณาโหลดใหม่", 409, "MASTER_CHANGED");
+    return NextResponse.json(serializeProductMaster(saved), { status: result.created ? 201 : 200 });
   } catch (error) {
     console.error("POST /api/products failed", error);
     return apiErrorResponse("เพิ่มสินค้าไม่สำเร็จ", 500, "INTERNAL_ERROR");
