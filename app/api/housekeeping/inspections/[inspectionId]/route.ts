@@ -1,18 +1,15 @@
 import {
-  ChargeType,
   InspectionItemType,
-  InspectionStatus,
-  RoomStatus,
 } from "@/generated/prisma/client";
 import {
   apiErrorResponse,
+  isRecord,
   readJsonObject,
   validationErrorResponse,
   type ValidationIssue,
 } from "@/lib/api/validation";
-import { getCurrentUser } from "@/lib/auth/current-user";
-import { recordAuditLog } from "@/lib/audit/audit-log";
-import { prisma } from "@/lib/prisma";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { createClient } from "@/lib/supabase/server";
 import { NextRequest, NextResponse } from "next/server";
 
 type InspectionItemInput = {
@@ -50,7 +47,9 @@ export async function PATCH(
 ) {
   try {
     const { inspectionId } = await params;
-    const currentUser = await getCurrentUser();
+    const authorization = await authorizeCurrentUser("inspection.write");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized" || authorization.currentUser.employee?.mustResetPassword) return apiErrorResponse("ไม่มีสิทธิ์บันทึกผลตรวจ", 403, "FORBIDDEN");
     const parsed = await readJsonObject(request);
     if (!parsed.ok) return parsed.response;
 
@@ -63,6 +62,8 @@ export async function PATCH(
           : null;
     const complete = parsed.body.complete;
     const itemsValue = parsed.body.items;
+    const missing = parsed.body.missingInspection ?? false;
+    if (typeof missing !== "boolean") return apiErrorResponse("ข้อมูลรายการตรวจไม่ถูกต้อง", 400, "INVALID_INPUT");
     const items: InspectionItemInput[] = [];
 
     if (notes === null) {
@@ -71,7 +72,7 @@ export async function PATCH(
     if (complete !== undefined && typeof complete !== "boolean") {
       issues.push({ path: "complete", message: "Complete flag must be boolean" });
     }
-    if (itemsValue !== undefined && !Array.isArray(itemsValue)) {
+    if (!Array.isArray(itemsValue)) {
       issues.push({ path: "items", message: "Inspection items must be an array" });
     }
     if (Array.isArray(itemsValue)) {
@@ -112,7 +113,7 @@ export async function PATCH(
             message: "Inspection item description is required",
           });
         }
-        if (!Number.isFinite(quantity) || quantity <= 0) {
+        if (!Number.isInteger(quantity) || quantity <= 0 || quantity > 2147483647) {
           issues.push({
             path: `items.${index}.quantity`,
             message: "Inspection item quantity must be greater than 0",
@@ -137,8 +138,8 @@ export async function PATCH(
         if (
           catalogId &&
           description &&
-          Number.isFinite(quantity) &&
-          quantity > 0 &&
+          Number.isInteger(quantity) &&
+          quantity > 0 && quantity <= 2147483647 &&
           Number.isFinite(unitPrice) &&
           unitPrice >= 0 &&
           typeof type === "string" &&
@@ -162,147 +163,32 @@ export async function PATCH(
         issues,
       );
 
-    const result = await prisma.$transaction(async (tx) => {
-      const catalogs = await tx.inspectionCatalog.findMany({
-        where: {
-          id: {
-            in: items
-              .map((item) => item.catalogId)
-              .filter((id): id is string => Boolean(id)),
-          },
-          isActive: true,
-        },
-      });
-      if (catalogs.length !== items.length) throw new Error("INVALID_CATALOG");
-      const catalogMap = new Map(catalogs.map((item) => [item.id, item]));
-      const pricedItems = items.map((item) => {
-        const catalog = catalogMap.get(item.catalogId!);
-        if (!catalog) throw new Error("INVALID_CATALOG");
-        return {
-          catalogId: catalog.id,
-          type: catalog.type,
-          description: catalog.name,
-          quantity: item.quantity,
-          unitPrice: Number(catalog.unitPrice),
-          imageUrl: item.imageUrl,
-        };
-      });
-      const current = await tx.roomInspection.findUnique({
-        where: { id: inspectionId },
-        include: {
-          charge: true,
-          bookingRoom: {
-            include: {
-              room: true,
-              booking: {
-                include: {
-                  charges: true,
-                  payments: { where: { status: "PAID" } },
-                  orders: {
-                    where: { status: { not: "CANCELLED" } },
-                    include: { items: true },
-                  },
-                },
-              },
-            },
-          },
-        },
-      });
-      if (!current) throw new Error("NOT_FOUND");
-      const booking = current.bookingRoom.booking;
-      await tx.inspectionItem.deleteMany({ where: { inspectionId } });
-      if (pricedItems.length)
-        await tx.inspectionItem.createMany({
-          data: pricedItems.map((item) => ({
-            inspectionId,
-            catalogId: item.catalogId,
-            type: item.type,
-            description: item.description.trim(),
-            quantity: item.quantity,
-            unitPrice: item.unitPrice,
-            imageUrl: item.imageUrl,
-          })),
-        });
-      const completed =
-        complete || current.status === InspectionStatus.COMPLETED;
-      const completedById = completed
-        ? (current.completedById ?? currentUser?.employee?.id ?? null)
-        : null;
-      const updatedInspection = await tx.roomInspection.update({
-        where: { id: inspectionId },
-        data: {
-          notes: notes || null,
-          status: completed
-            ? InspectionStatus.COMPLETED
-            : InspectionStatus.IN_PROGRESS,
-          completedAt: completed ? (current.completedAt ?? new Date()) : null,
-          completedById,
-        },
-        select: { id: true, status: true, completedById: true },
-      });
-      if (completed)
-        await tx.room.update({
-          where: { id: current.bookingRoom.roomId },
-          data: { status: RoomStatus.AVAILABLE },
-        });
-      const amount = pricedItems.reduce(
-        (sum, item) => sum + item.quantity * item.unitPrice,
-        0,
-      );
-      const description = pricedItems.length
-        ? `ตรวจห้อง ${current.bookingRoom.room.number}: ${pricedItems.map((item) => `${item.description} x${item.quantity}`).join(", ")}`
-        : `ตรวจห้อง ${current.bookingRoom.room.number}: ไม่มีค่าใช้จ่ายเพิ่ม`;
-      if (amount > 0)
-        await tx.charge.upsert({
-          where: { inspectionId },
-          update: { amount, description },
-          create: {
-            bookingId: booking.id,
-            inspectionId,
-            type: ChargeType.OTHER,
-            description,
-            amount,
-          },
-        });
-      else if (current.charge)
-        await tx.charge.delete({ where: { id: current.charge.id } });
-      return {
-        inspectionId: updatedInspection.id,
-        bookingId: booking.id,
-        status: updatedInspection.status,
-        itemCount: pricedItems.length,
-        chargeAmount: amount,
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("resident_save_checkout_inspection", {
+      p_id: inspectionId,
+      p_missing: missing,
+      p_notes: notes ?? null,
+      p_complete: complete === true,
+      p_items: items.map(({ catalogId, quantity, imageUrl }) => ({ catalogId, quantity, imageUrl })),
+    });
+    if (error?.code === "42501") return apiErrorResponse("ไม่มีสิทธิ์บันทึกหรือปิดงานตรวจห้อง", 403, "FORBIDDEN");
+    if (error?.code === "P0002") return apiErrorResponse("ไม่พบรายการตรวจห้อง", 404, "NOT_FOUND");
+    if (error?.code === "22023" || error?.code === "22P02" || error?.code === "22003") {
+      const messages: Record<string, string> = {
+        INVALID_CATALOG: "พบรายการที่ไม่มีในราคากลาง กรุณาเลือกใหม่",
+        BOOKING_CLOSED: "งานยังไม่เช็กเอาต์หรือปิดแล้ว ไม่สามารถแก้ไขผลตรวจได้",
+        PAYMENT_RESERVED: "มีรายการ QR รอชำระหรือรอตรวจสอบ กรุณาตรวจสอบยอดก่อนลดค่าใช้จ่าย",
+        INSPECTION_CHANGED: "รายการตรวจถูกเปลี่ยนแปลง กรุณาโหลดข้อมูลใหม่",
       };
-    });
-    await recordAuditLog({
-      actor: {
-        employeeId: currentUser?.employee?.id,
-        authUserId: currentUser?.user.id,
-      },
-      action: "HOUSEKEEPING_INSPECTION_UPDATED",
-      entityType: "ROOM_INSPECTION",
-      entityId: result.inspectionId,
-      metadata: {
-        bookingId: result.bookingId,
-        status: result.status,
-        itemCount: result.itemCount,
-        chargeAmount: result.chargeAmount,
-        completedById: result.status === InspectionStatus.COMPLETED
-          ? currentUser?.employee?.id ?? null
-          : null,
-      },
-    });
+      const conflict = ["BOOKING_CLOSED", "PAYMENT_RESERVED", "INSPECTION_CHANGED"].includes(error.message);
+      return apiErrorResponse(messages[error.message] ?? "ข้อมูลรายการตรวจไม่ถูกต้อง", conflict ? 409 : 400, messages[error.message] ? error.message : "INVALID_INPUT");
+    }
+    if (error || !isRecord(data) || data.success !== true) {
+      console.error("Inspection RPC failed", error?.code);
+      return apiErrorResponse("ไม่สามารถยืนยันผลบันทึก กรุณาโหลดข้อมูลใหม่", 500, "INTERNAL_ERROR");
+    }
     return NextResponse.json({ success: true });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "";
-    if (message === "NOT_FOUND")
-      return apiErrorResponse("ไม่พบรายการตรวจห้อง", 404, "NOT_FOUND");
-    if (message === "INVALID_CATALOG")
-      return apiErrorResponse(
-        "พบรายการที่ไม่มีในราคากลาง กรุณาเลือกใหม่",
-        400,
-        "INVALID_CATALOG",
-      );
     console.error("PATCH inspection failed", error);
     return apiErrorResponse("ไม่สามารถบันทึกผลตรวจได้", 500, "INTERNAL_ERROR");
   }

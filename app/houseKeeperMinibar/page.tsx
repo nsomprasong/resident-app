@@ -12,6 +12,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import Modal from "@/components/ui/Modal";
+import { useEmployeePermissions } from "@/components/auth/EmployeePermissionsProvider";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { prepareImageForUpload } from "@/lib/media/prepare-image-upload";
 
@@ -33,6 +34,7 @@ interface Item {
 interface Inspection {
   id: string;
   status: string;
+  missingInspection?: boolean;
   notes?: string;
   room: string;
   zone?: string;
@@ -49,6 +51,7 @@ const typeLabels: Record<ItemType, string> = {
   OTHER: "อื่น ๆ",
 };
 export default function HousekeepingPage() {
+  const { can } = useEmployeePermissions();
   const [list, setList] = useState<Inspection[]>([]);
   const [catalogs, setCatalogs] = useState<Catalog[]>([]);
   const [selected, setSelected] = useState<Inspection | null>(null);
@@ -56,6 +59,7 @@ export default function HousekeepingPage() {
   const [notes, setNotes] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [uploadingIndex, setUploadingIndex] = useState<number | null>(null);
   const [error, setError] = useState("");
   const fileInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
@@ -183,9 +187,10 @@ export default function HousekeepingPage() {
     );
   };
   const save = async (complete: boolean) => {
-    if (!selected) return;
+    if (!selected || savingRef.current || !can("inspection.write") || (complete && selected.status !== "COMPLETED" && !can("inspection.complete"))) return;
     if (items.some((item) => !item.catalogId))
       return setError("กรุณาเลือกรายละเอียดให้ครบทุกหัวข้อ");
+    savingRef.current = true;
     setSaving(true);
     setError("");
     try {
@@ -194,7 +199,7 @@ export default function HousekeepingPage() {
         {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ notes, items, complete }),
+          body: JSON.stringify({ notes, items, complete, missingInspection: selected.missingInspection ?? false }),
         },
       );
       const data = (await response.json()) as { message?: string };
@@ -204,6 +209,7 @@ export default function HousekeepingPage() {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "บันทึกไม่สำเร็จ");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -458,14 +464,14 @@ export default function HousekeepingPage() {
           {error && <p className="text-sm text-destructive">{error}</p>}
           <div className="grid grid-cols-2 gap-3">
             <button
-              disabled={saving}
+              disabled={saving || uploadingIndex !== null || !can("inspection.write")}
               onClick={() => save(false)}
               className="rounded-xl border border-border px-4 py-3"
             >
               บันทึกไว้ก่อน
             </button>
             <button
-              disabled={saving}
+              disabled={saving || uploadingIndex !== null || !can("inspection.write") || !can("inspection.complete")}
               onClick={() => save(true)}
               className="inline-flex items-center justify-center gap-2 rounded-xl bg-success px-4 py-3 text-primary-foreground"
             >

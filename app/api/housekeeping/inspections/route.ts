@@ -1,67 +1,46 @@
-import { BookingStatus } from "@/generated/prisma/client";
+import { BookingStatus, InspectionStatus } from "@/generated/prisma/client";
 import { compareRoomsByZoneAndNumber } from "@/lib/bookings/room-sort";
 import { calculateBookingFinancialSummary } from "@/lib/payments/financial-summary";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { apiErrorResponse } from "@/lib/api/validation";
 import { prisma } from "@/lib/prisma";
 import { NextResponse } from "next/server";
 
 export async function GET() {
   try {
-    const missing = await prisma.bookingRoom.findMany({
-      where: {
-        booking: { status: BookingStatus.CHECKED_OUT, closedAt: null },
-        inspection: null,
-      },
-      select: { id: true },
-    });
-    if (missing.length)
-      await prisma.roomInspection.createMany({
-        data: missing.map((item) => ({ bookingRoomId: item.id })),
-      });
-    const inspections = await prisma.roomInspection.findMany({
-      where: {
-        bookingRoom: {
-          booking: { status: BookingStatus.CHECKED_OUT, closedAt: null },
-        },
-      },
+    const authorization = await authorizeCurrentUser("inspection.read");
+    if (authorization.status === "unauthenticated") return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHENTICATED");
+    if (authorization.status !== "authorized" || authorization.currentUser.employee?.mustResetPassword) return apiErrorResponse("ไม่มีสิทธิ์ดูรายการตรวจห้อง", 403, "FORBIDDEN");
+    // Read-only, including historical checkouts not yet assigned an inspection.
+    const inspections = await prisma.bookingRoom.findMany({
+      where: { booking: { status: BookingStatus.CHECKED_OUT, closedAt: null } },
       include: {
-        items: true,
-        completedBy: { select: { id: true, name: true } },
-        bookingRoom: {
-          include: {
-            room: { include: { zone: { select: { id: true, name: true } } } },
-            booking: {
-              include: {
-                guest: true,
-                tourGroup: true,
-                charges: true,
-                payments: { select: { id: true, amount: true, status: true } },
-                paymentRefunds: { select: { amount: true, paymentId: true } },
-                orders: {
-                  where: { status: { not: "CANCELLED" } },
-                  include: { items: true },
-                },
-              },
-            },
-          },
-        },
+        inspection: { include: { items: true, completedBy: { select: { id: true, name: true } } } },
+        room: { include: { zone: { select: { id: true, name: true } } } },
+        booking: { include: {
+          guest: true,
+          tourGroup: true,
+          charges: true,
+          payments: { select: { id: true, amount: true, status: true } },
+          paymentRefunds: { select: { amount: true, paymentId: true } },
+          orders: { where: { status: { not: "CANCELLED" } }, include: { items: true } },
+        } },
       },
     });
     const sorted = [...inspections].sort((left, right) =>
       compareRoomsByZoneAndNumber(
         {
-          number: left.bookingRoom.room.number,
-          zoneName: left.bookingRoom.room.zone.name,
+          number: left.room.number,
+          zoneName: left.room.zone.name,
         },
         {
-          number: right.bookingRoom.room.number,
-          zoneName: right.bookingRoom.room.zone.name,
+          number: right.room.number,
+          zoneName: right.room.zone.name,
         },
       ),
     );
     return NextResponse.json(
-      sorted.map((inspection) => {
-        const booking = inspection.bookingRoom.booking;
-        const room = inspection.bookingRoom.room;
+      sorted.map(({ id, booking, room, inspection }) => {
         const financialSummary = calculateBookingFinancialSummary({
           charges: booking.charges,
           orders: booking.orders,
@@ -69,9 +48,10 @@ export async function GET() {
           paymentRefunds: booking.paymentRefunds,
         });
         return {
-          id: inspection.id,
-          status: inspection.status,
-          notes: inspection.notes,
+          id: inspection?.id ?? id,
+          missingInspection: !inspection,
+          status: inspection?.status ?? InspectionStatus.PENDING,
+          notes: inspection?.notes ?? null,
           room: room.number,
           zone: room.zone.name,
           bookingId: booking.id,
@@ -80,12 +60,12 @@ export async function GET() {
             [booking.guest?.firstName, booking.guest?.lastName]
               .filter(Boolean)
               .join(" "),
-          completedAt: inspection.completedAt?.toISOString() ?? null,
-          completedByName: inspection.completedBy?.name ?? null,
+          completedAt: inspection?.completedAt?.toISOString() ?? null,
+          completedByName: inspection?.completedBy?.name ?? null,
           paid:
             financialSummary.netPaidTotal >= financialSummary.grandTotal &&
             financialSummary.grandTotal > 0,
-          items: inspection.items.map((item) => ({
+          items: (inspection?.items ?? []).map((item) => ({
             id: item.id,
             catalogId: item.catalogId,
             type: item.type,

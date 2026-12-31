@@ -1,6 +1,7 @@
 import { apiErrorResponse } from "@/lib/api/validation";
 import { recordAuditLog } from "@/lib/audit/audit-log";
-import { getCurrentUser } from "@/lib/auth/current-user";
+import { authorizeCurrentUser } from "@/lib/auth/authorization-server";
+import { sniffImageMime } from "@/lib/media/image-mime";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -35,26 +36,19 @@ async function ensurePublicBucket() {
     throw new Error(listError.message);
   }
   const exists = buckets?.some((bucket) => bucket.name === BUCKET);
-  if (!exists) {
-    const { error: createError } = await admin.storage.createBucket(BUCKET, {
-      public: true,
-      fileSizeLimit: MAX_BYTES,
-      allowedMimeTypes: [...ALLOWED_TYPES],
-    });
-    if (createError) {
-      throw new Error(createError.message);
-    }
-  }
+  if (!exists) throw new Error("Inspection image storage is not configured");
   return admin;
 }
 
 export async function POST(request: NextRequest) {
   try {
-    const currentUser = await getCurrentUser();
-    if (!currentUser) {
+    const authorization = await authorizeCurrentUser("inspection.write");
+    if (authorization.status === "unauthenticated") {
       return apiErrorResponse("กรุณาเข้าสู่ระบบ", 401, "UNAUTHORIZED");
     }
 
+    if (authorization.status !== "authorized" || authorization.currentUser.employee?.mustResetPassword) return apiErrorResponse("ไม่มีสิทธิ์อัปโหลดรูปตรวจห้อง", 403, "FORBIDDEN");
+    const currentUser = authorization.currentUser;
     const formData = await request.formData();
     const fileValue = formData.get("file");
     if (!(fileValue instanceof File)) {
@@ -77,10 +71,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const bytes = new Uint8Array(await fileValue.arrayBuffer());
+    if (sniffImageMime(bytes) !== fileValue.type) return apiErrorResponse("ชนิดไฟล์ภาพไม่ตรงกับเนื้อหา", 400, "VALIDATION_ERROR");
     const admin = await ensurePublicBucket();
     const ext = extensionForMime(fileValue.type);
     const objectPath = `${Date.now()}-${crypto.randomUUID()}.${ext}`;
-    const bytes = new Uint8Array(await fileValue.arrayBuffer());
 
     const { error: uploadError } = await admin.storage
       .from(BUCKET)

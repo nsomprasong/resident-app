@@ -54,6 +54,7 @@ export default function EditBookingInspectionDialog({
   const [notes, setNotes] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [uploadingIndex, setUploadingIndex] = useState<number | null>(null);
   const [error, setError] = useState("");
   const fileInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
@@ -165,10 +166,12 @@ export default function EditBookingInspectionDialog({
   };
 
   const save = async () => {
+    if (savingRef.current) return;
     if (items.some((item) => !item.catalogId)) {
       setError("กรุณาเลือกรายละเอียดให้ครบทุกหัวข้อ");
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     setError("");
     try {
@@ -187,6 +190,7 @@ export default function EditBookingInspectionDialog({
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "บันทึกไม่สำเร็จ");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -208,7 +212,7 @@ export default function EditBookingInspectionDialog({
           </button>
           <button
             type="button"
-            disabled={saving || loading}
+            disabled={saving || loading || uploadingIndex !== null}
             onClick={() => void save()}
             className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground disabled:opacity-50"
           >

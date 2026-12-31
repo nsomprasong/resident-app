@@ -135,7 +135,7 @@ export default function BookingDetailPage() {
     data?.status ?? "",
   );
   const canEditInspection =
-    can("inspection.write") && Boolean(data) && !data?.jobClosed;
+    can("inspection.write") && data?.status === "CHECKED_OUT" && !data?.jobClosed;
   const canResourcePricing = can("resource.manage");
   const canOrderPricing = can("order.write");
   const canBulkPricing = canResourcePricing || canOrderPricing;
@@ -444,6 +444,7 @@ export default function BookingDetailPage() {
 
   const billItems = [
     ...data.charges.flatMap((item) => {
+      if (item.inspectionId && item.price === 0 && !item.inspectionItems?.length) return [];
       if (item.inspectionItems?.length && item.inspectionId) {
         const roomLabel = item.inspectionRoom
           ? `ห้อง ${item.inspectionRoom}`
