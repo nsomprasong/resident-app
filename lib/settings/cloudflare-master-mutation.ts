@@ -14,6 +14,7 @@ const permissions = {
   food_set: "catalog.manage",
   payment_channel: "payment_channel.manage",
   charge_template: "booking.write",
+  promptpay_account: "payment.promptpay_settings.manage",
 } as const satisfies Record<string, Permission>;
 
 type MasterEntity = keyof typeof permissions;
@@ -44,7 +45,7 @@ export async function mutateMaster(
     };
     if (error.code === "22023" || error.code === "22P02" || error.code === "22003") {
       if (conflicts[error.message]) return { ok: false as const, response: apiErrorResponse(conflicts[error.message], 409, error.message) };
-      const relationFields: Record<string, string> = { INVALID_ZONE: "zoneId", INVALID_ROOM_TYPE: "roomTypeId", INVALID_PRODUCT_TYPE: "typeId", INVALID_CATEGORY: "categoryId", INVALID_ITEMS: "items" };
+      const relationFields: Record<string, string> = { INVALID_ZONE: "zoneId", INVALID_ROOM_TYPE: "roomTypeId", INVALID_PRODUCT_TYPE: "typeId", INVALID_CATEGORY: "categoryId", INVALID_ITEMS: "items", INVALID_IDENTIFIER: "identifier" };
       if (relationFields[error.message]) return { ok: false as const, response: validationErrorResponse("ความสัมพันธ์ข้อมูลไม่ถูกต้อง", [{ path: relationFields[error.message], message: "ไม่พบข้อมูลหรือข้อมูลนี้ปิดใช้งานอยู่" }]) };
       return { ok: false as const, response: apiErrorResponse("ข้อมูลพื้นฐานไม่ถูกต้อง กรุณาตรวจสอบและลองใหม่", 400, "INVALID_INPUT") };
     }
